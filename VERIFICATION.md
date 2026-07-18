@@ -180,6 +180,34 @@ vectorized f32 orders across 3/4 of the layers — exactly the noise the
 canonical `--dtype` semantics exist to replace with a platform-independent
 definition.
 
+## Reference point: llama.cpp CPU (measured on the same machine)
+
+CPU-only llama.cpp (master @ 1d1d9a9ed, build 9968, GGML_NATIVE: AVX512 +
+VNNI + BF16 + REPACK), Qwen3.6-27B, pp91/tg32, r=3, warm page cache, best
+thread count (16 — SMT never helps it); full tables and repro commands in
+`notes/llamacpp_setup.md`:
+
+| engine | compute | prefill 91 tok | decode | effective compute |
+|---|---|---|---|---|
+| oracle (f64, bitwise) | f64 fma | 15.0–15.4 tok/s (5.9–6.1 s) | n/a (prefill referee) | ~0.82 TFLOP/s ≈ 37 % of f64 peak |
+| llama.cpp BF16 GGUF | bf16 dot (vdpbf16ps) | 70.5 tok/s | 1.20 tok/s | ~3.75 TFLOP/s ≈ 43 % of bf16 peak |
+| llama.cpp Q8_K_XL | int8 VNNI | 43.4 tok/s | 1.85 tok/s | — |
+
+Reading: llama.cpp's 4.6× prefill advantage over the oracle decomposes as
+≈ 4× from arithmetic precision (Zen 5: 32 f64 FLOP/cycle/core vs ~128
+bf16-dot FLOP/cycle/core) × ≈ 1.15× kernel efficiency (43 % vs 37 % of the
+respective peaks) — i.e. the f64 referee kernels are in the same efficiency
+league as llama.cpp's hand-tuned ones, and the entire remaining gap is the
+precision the oracle exists to provide. Q8 prefill is *slower* than bf16
+(dequant overhead vs native bf16 GEMM) but wins decode, which is pure
+weight-bandwidth (1.20 t/s × 51 GiB ≈ 61 GB/s ≈ DRAM). The oracle at 16
+threads ≈ 32 threads (6.08 vs 6.19 s).
+
+The instruction-level profile of the oracle's remaining headroom (bound by
+L1 demand fills from L2; 54 % of FMA-port peak inside the gemm; ranked
+bitwise-safe next steps: i-panel blocking with parked accumulators, gate+up
+fusion, software prefetch) is in `notes/profile_analysis.md`.
+
 ## Scope and caveats
 
 - Batch 1, prefill logits, text path. Vision tower not implemented (ignored
