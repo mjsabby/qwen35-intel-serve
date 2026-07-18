@@ -167,6 +167,65 @@ namespace qwen35bf16
         }
     }
 
+    // several gemms sharing the same X (q|k|v, gate|up, in_qkv|z|b|a), executed
+    // in ONE parallel region over the concatenated row-block space — same
+    // per-element results as separate gemm_b calls, ~4x fewer region barriers
+    // per layer and better load balance
+    struct GemmJob
+    {
+        const st::Tensor *W;
+        int64_t base;
+        float *Y;
+        int64_t out;
+    };
+
+    inline void gemm_b_multi(const GemmJob *jobs, int nj, const uint16_t *X, int64_t T,
+                             int64_t in)
+    {
+        constexpr int R = 5, C = 5;
+        int64_t nb[8], pre[9];
+        pre[0] = 0;
+        for (int j = 0; j < nj; ++j)
+        {
+            nb[j] = (jobs[j].out + R - 1) / R;
+            pre[j + 1] = pre[j] + nb[j];
+        }
+        const int64_t total = pre[nj];
+#pragma omp parallel for schedule(static)
+        for (int64_t b = 0; b < total; ++b)
+        {
+            int j = 0;
+            while (b >= pre[j + 1])
+                ++j;
+            const GemmJob &g = jobs[j];
+            const int64_t ob = b - pre[j];
+            const int64_t o0 = ob * R, nr = std::min<int64_t>(R, g.out - o0);
+            const uint16_t *wr[R];
+            for (int64_t r = 0; r < nr; ++r)
+                wr[r] = wbits(*g.W, g.base + (o0 + r) * in);
+            int64_t t = 0;
+#if defined(__AVX512BF16__)
+            if (nr == R)
+            {
+                const uint16_t *xc[C];
+                float tile[R * C];
+                for (; t + C <= T; t += C)
+                {
+                    for (int64_t c = 0; c < C; ++c)
+                        xc[c] = X + (t + c) * in;
+                    bdot_tile<R, C>(wr, xc, in, tile);
+                    for (int64_t r = 0; r < R; ++r)
+                        for (int64_t c = 0; c < C; ++c)
+                            g.Y[(t + c) * g.out + o0 + r] = rndb(tile[r * C + c]);
+                }
+            }
+#endif
+            for (; t < T; ++t)
+                for (int64_t r = 0; r < nr; ++r)
+                    g.Y[t * g.out + o0 + r] = rndb(bdot(wr[r], X + t * in, in));
+        }
+    }
+
     // ---------------------------------------------------------------- f32 helpers
 
     inline void pack_bf16(const float *x, int64_t n, uint16_t *dst)
@@ -285,6 +344,10 @@ namespace qwen35bf16
         std::vector<float> G(size_t(T * I)), U(size_t(T * I));
         std::vector<float> qkv(size_t(T * Cd)), z(size_t(T * Vd)), bb(size_t(T * nvh)),
             aa(size_t(T * nvh)), core(size_t(T * nvh * dv));
+        std::vector<float> Q(size_t(T * nq * D)), Gt(size_t(T * nq * D));
+        std::vector<float> conv(size_t(T * Cd)), cw(size_t(Cd * c.linear_conv_kernel_dim));
+        std::vector<float> q(size_t(T * nkh * dk)), k(size_t(T * nkh * dk)),
+            v(size_t(T * nvh * dv)), beta(size_t(T * nvh)), g(size_t(T * nvh));
 
         auto rope1 = [&](float *x, int64_t t)
         { // f32 rope on the first `rot` dims, one bf16 rounding per element
@@ -306,15 +369,14 @@ namespace qwen35bf16
 
             if (c.layer_is_linear(li))
             { // ---- gated DeltaNet, f32 scan
-                gemm_b(*lw.in_qkv, 0, xb.data(), qkv.data(), T, H, Cd);
-                gemm_b(*lw.in_z, 0, xb.data(), z.data(), T, H, Vd);
-                gemm_b(*lw.in_b, 0, xb.data(), bb.data(), T, H, nvh);
-                gemm_b(*lw.in_a, 0, xb.data(), aa.data(), T, H, nvh);
+                const GemmJob gj[4] = {{lw.in_qkv, 0, qkv.data(), Cd},
+                                       {lw.in_z, 0, z.data(), Vd},
+                                       {lw.in_b, 0, bb.data(), nvh},
+                                       {lw.in_a, 0, aa.data(), nvh}};
+                gemm_b_multi(gj, 4, xb.data(), T, H);
                 // conv (bf16-rounded output) + silu
-                std::vector<float> cw(size_t(Cd * c.linear_conv_kernel_dim));
                 load_par(*lw.conv_w, 0, Cd * c.linear_conv_kernel_dim, cw.data());
                 const int64_t Kk = c.linear_conv_kernel_dim;
-                std::vector<float> conv(size_t(T * Cd));
 #pragma omp parallel for schedule(static)
                 for (int64_t ch = 0; ch < Cd; ++ch)
                 {
@@ -332,8 +394,6 @@ namespace qwen35bf16
                     }
                 }
                 // split, l2norm, decay params, per-head f32 scan
-                std::vector<float> q(size_t(T * nkh * dk)), k(size_t(T * nkh * dk)),
-                    v(size_t(T * nvh * dv)), beta(size_t(T * nvh)), g(size_t(T * nvh));
                 const float qscale = 1.0f / std::sqrt(float(dk));
 #pragma omp parallel for schedule(static) collapse(2)
                 for (int64_t t = 0; t < T; ++t)
@@ -355,7 +415,6 @@ namespace qwen35bf16
                 std::vector<float> Alog(static_cast<size_t>(nvh)), dtb(static_cast<size_t>(nvh));
                 load_par(*lw.A_log, 0, nvh, Alog.data());
                 load_par(*lw.dt_bias, 0, nvh, dtb.data());
-#pragma omp parallel for schedule(static)
                 for (int64_t j = 0; j < T * nvh; ++j)
                 {
                     const int64_t hh = j % nvh;
@@ -403,18 +462,18 @@ namespace qwen35bf16
                         ss += x[i] * x[i];
                     const float r5 = 1.0f / std::sqrt(ss / float(dv) + float(c.rms_norm_eps));
                     for (int64_t i = 0; i < dv; ++i)
-                        x[i] = rndb((gnw[size_t(i)] * (x[i] * r5)) * siluf(zz[i]));
+                        xb[size_t(r * dv + i)] =
+                            f32_to_bf16((gnw[size_t(i)] * (x[i] * r5)) * siluf(zz[i]));
                 }
-                pack_bf16(core.data(), T * Vd, xb.data());
                 gemm_b(*lw.gdn_out, 0, xb.data(), mix.data(), T, Vd, H);
             }
             else
             { // ---- full attention (flash semantics: no S/P materialization)
-                gemm_b(*lw.q_proj, 0, xb.data(), QG.data(), T, H, nq * 2 * D);
-                gemm_b(*lw.k_proj, 0, xb.data(), K.data(), T, H, nkv * D);
-                gemm_b(*lw.v_proj, 0, xb.data(), Vv.data(), T, H, nkv * D);
+                const GemmJob gj[3] = {{lw.q_proj, 0, QG.data(), nq * 2 * D},
+                                       {lw.k_proj, 0, K.data(), nkv * D},
+                                       {lw.v_proj, 0, Vv.data(), nkv * D}};
+                gemm_b_multi(gj, 3, xb.data(), T, H);
                 load_par(*lw.q_norm, 0, D, nw.data());
-                std::vector<float> Q(size_t(T * nq * D)), Gt(size_t(T * nq * D));
 #pragma omp parallel for schedule(static) collapse(2)
                 for (int64_t t = 0; t < T; ++t)
                     for (int64_t hh2 = 0; hh2 < nq; ++hh2)
@@ -443,7 +502,9 @@ namespace qwen35bf16
                     {
                         const int64_t g2 = hh2 / groups;
                         const float *qp = &Q[size_t((tq * nq + hh2) * D)];
-                        std::vector<float> sc(size_t(tq + 1));
+                        static thread_local std::vector<float> sc;
+                        if (int64_t(sc.size()) < T)
+                            sc.resize(static_cast<size_t>(T));
                         float mx = -HUGE_VALF;
                         for (int64_t tk = 0; tk <= tq; ++tk)
                         {
@@ -472,10 +533,10 @@ namespace qwen35bf16
                                 o[d] = std::fmaf(p, vp[d], o[d]);
                         }
                         const float *gt = &Gt[size_t((tq * nq + hh2) * D)];
+                        uint16_t *ob = &xb[size_t((tq * nq + hh2) * D)];
                         for (int64_t d = 0; d < D; ++d)
-                            o[d] = rndb(rndb(o[d]) * rndb(sigmoidf(gt[d])));
+                            ob[d] = f32_to_bf16(rndb(o[d]) * rndb(sigmoidf(gt[d])));
                     }
-                pack_bf16(O.data(), T * nq * D, xb.data());
                 gemm_b(*lw.o_proj, 0, xb.data(), mix.data(), T, nq * D, H);
             }
             for (int64_t j = 0; j < T * H; ++j)
@@ -485,8 +546,8 @@ namespace qwen35bf16
             load_par(*lw.post_attn_ln, 0, H, lnw.data());
             rms1p_rows(h.data(), lnw.data(), float(c.rms_norm_eps), xn.data(), T, H,
                        xb.data());
-            gemm_b(*lw.gate, 0, xb.data(), G.data(), T, H, I);
-            gemm_b(*lw.up, 0, xb.data(), U.data(), T, H, I);
+            const GemmJob gj[2] = {{lw.gate, 0, G.data(), I}, {lw.up, 0, U.data(), I}};
+            gemm_b_multi(gj, 2, xb.data(), T, H);
 #pragma omp parallel for schedule(static)
             for (int64_t j = 0; j < T * I; ++j)
             { // gemm outputs are already bf16-valued; act + product materialize

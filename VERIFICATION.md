@@ -228,13 +228,23 @@ Measured against the oracle's `--dtype bf16 --attn flash` contract
 | exec-bf16 vs contract | 106 | **91/91** |
 | stock torch bf16 vs contract (0.8B) | 125 | 90/91 |
 
-Speed: 27B prefill 1.67 s = 54.5 tok/s (≈2.9 TFLOP/s ≈ 33 % of bf16 peak) —
-3.6× the f64 referee and 77 % of llama.cpp's hand-tuned bf16 path (70.5
-tok/s) at first cut. The first profile of this path found 91 % of cycles in
-OpenMP region churn (the bf16 tiles are that fast); fusing the
-materialization rounding into the GEMM writes, emitting packed bf16 from the
-norm pass, and running tiny GEMMs serial brought the 27B to the numbers
-above. Dense text path only for now (MoE/MTP execution: future work).
+Speed: 27B prefill **1.41 s = 64.5 tok/s** — 4.3× the f64 referee and
+**~90 % of llama.cpp's hand-tuned bf16 path** (70.5 tok/s). The chase was
+profile-driven and entirely orchestration-side: the first cut (1.67 s)
+showed 91 % OpenMP region churn on small models and 25 % on the 27B; fusing
+the materialization rounding into the GEMM writes, emitting packed bf16 from
+the norm/gate passes, running tiny GEMMs serial, hoisting per-layer buffer
+allocations, and merging the same-input GEMM groups (q|k|v, gate|up,
+in_qkv|z|b|a) into single parallel regions over a concatenated row-block
+space (`gemm_b_multi`) took spin from 25 % to ~12 % — every step verified
+value-preserving by `cmp`. A bf16 tile-shape sweep (6×4/8×3/4×6/4×7/3×8)
+confirmed 5×5 (tied with 4×6). The GEMM kernel itself runs at ≈4.7 TFLOP/s —
+above llama.cpp's overall effective rate; the residual ~12 % barrier spin is
+the remaining gap, and collapsing each layer to one parallel region is the
+identified (not yet taken) next step. Small models are the wrong proxy for
+this path — at 0.8B scale it is orchestration-bound (91 % spin), so kernel
+conclusions only transfer from 27B-scale or shape-exact microbenches. Dense
+text path only for now (MoE/MTP execution: future work).
 
 ## Scope and caveats
 
