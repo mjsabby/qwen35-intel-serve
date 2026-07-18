@@ -57,8 +57,10 @@ namespace qwen35bf16
     // op sequence per lane (fmaf), so results are lane-position independent.
     inline float exp_poly1(float x)
     {
-        x = std::min(88.72f, std::max(-87.33f, x));
-        const float n = std::nearbyintf(x * 1.44269504089f);
+        // clamp keeps |n| <= 126 so 2^n is a normal float constructed from
+        // exponent bits (no libm ldexpf); the magic-number add is RNE rounding
+        x = std::min(87.33f, std::max(-87.33f, x));
+        const float n = (std::fmaf(x, 1.44269504089f, 12582912.0f)) - 12582912.0f;
         float r = std::fmaf(n, -0.693359375f, x);
         r = std::fmaf(n, 2.12194440e-4f, r);
         float p = 1.9875691500e-4f;
@@ -68,16 +70,19 @@ namespace qwen35bf16
         p = std::fmaf(p, r, 1.6666665459e-1f);
         p = std::fmaf(p, r, 5.0000001201e-1f);
         p = std::fmaf(p * r, r, r) + 1.0f;
-        return std::ldexpf(p, int(n));
+        const uint32_t sb = uint32_t(int32_t(n) + 127) << 23;
+        float scale;
+        std::memcpy(&scale, &sb, 4);
+        return p * scale;
     }
 #if defined(__AVX512F__)
     inline __m512 exp_poly16(__m512 x)
     {
-        x = _mm512_min_ps(_mm512_set1_ps(88.72f),
+        x = _mm512_min_ps(_mm512_set1_ps(87.33f),
                           _mm512_max_ps(_mm512_set1_ps(-87.33f), x));
-        const __m512 n = _mm512_roundscale_ps(
-            _mm512_mul_ps(x, _mm512_set1_ps(1.44269504089f)),
-            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m512 mg = _mm512_set1_ps(12582912.0f);
+        const __m512 n = _mm512_sub_ps(
+            _mm512_fmadd_ps(x, _mm512_set1_ps(1.44269504089f), mg), mg);
         __m512 r = _mm512_fmadd_ps(n, _mm512_set1_ps(-0.693359375f), x);
         r = _mm512_fmadd_ps(n, _mm512_set1_ps(2.12194440e-4f), r);
         __m512 p = _mm512_set1_ps(1.9875691500e-4f);
@@ -141,6 +146,53 @@ namespace qwen35bf16
         for (; i < n; ++i)
             y[i] = 1.0f / (1.0f + exp_poly1(-x[i]));
     }
+
+#if defined(__AVX512BF16__)
+    // fused a[i] = rndb(a[i] + b[i]) via VCVTNEPS2BF16 (RNE; input denormals
+    // flush to zero — activations never reach f32-denormal range here)
+    inline void vadd_rndb(float *a, const float *b, int64_t n)
+    {
+        int64_t i = 0;
+        for (; i + 16 <= n; i += 16)
+        {
+            const __m512 sum =
+                _mm512_add_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i));
+            const __m256i bb = (__m256i)_mm512_cvtneps_pbh(sum);
+            _mm512_storeu_ps(
+                a + i, _mm512_castsi512_ps(
+                           _mm512_slli_epi32(_mm512_cvtepu16_epi32(bb), 16)));
+        }
+        for (; i < n; ++i)
+            a[i] = rndb(a[i] + b[i]);
+    }
+    // xb[i] = bf16( rndb(g[i]) * u[i] ) — the MLP act materialization chain
+    inline void vmulpack(const float *g, const float *u, uint16_t *xb, int64_t n)
+    {
+        int64_t i = 0;
+        for (; i + 16 <= n; i += 16)
+        {
+            const __m256i gb = (__m256i)_mm512_cvtneps_pbh(_mm512_loadu_ps(g + i));
+            const __m512 gr = _mm512_castsi512_ps(
+                _mm512_slli_epi32(_mm512_cvtepu16_epi32(gb), 16));
+            const __m512 pr = _mm512_mul_ps(gr, _mm512_loadu_ps(u + i));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(xb + i),
+                                (__m256i)_mm512_cvtneps_pbh(pr));
+        }
+        for (; i < n; ++i)
+            xb[i] = f32_to_bf16(rndb(g[i]) * u[i]);
+    }
+#else
+    inline void vadd_rndb(float *a, const float *b, int64_t n)
+    {
+        for (int64_t i = 0; i < n; ++i)
+            a[i] = rndb(a[i] + b[i]);
+    }
+    inline void vmulpack(const float *g, const float *u, uint16_t *xb, int64_t n)
+    {
+        for (int64_t i = 0; i < n; ++i)
+            xb[i] = f32_to_bf16(rndb(g[i]) * u[i]);
+    }
+#endif
 
     // ---------------------------------------------------------------- bf16 gemm
 
@@ -637,8 +689,7 @@ namespace qwen35bf16
                     }
                 gemm_b(*lw.o_proj, 0, xb.data(), mix.data(), T, nq * D, H);
             }
-            for (int64_t j = 0; j < T * H; ++j)
-                h[size_t(j)] = rndb(h[size_t(j)] + mix[size_t(j)]);
+            vadd_rndb(h.data(), mix.data(), T * H);
 
             // ---- MLP
             load_par(*lw.post_attn_ln, 0, H, lnw.data());
@@ -651,12 +702,10 @@ namespace qwen35bf16
             { // gemm outputs are already bf16-valued; act + product materialize
                 const int64_t j1 = std::min<int64_t>(T * I, j0 + 8192);
                 vsilu(&G[size_t(j0)], &G[size_t(j0)], j1 - j0);
-                for (int64_t j = j0; j < j1; ++j)
-                    xb[size_t(j)] = f32_to_bf16(rndb(G[size_t(j)]) * U[size_t(j)]);
+                vmulpack(&G[size_t(j0)], &U[size_t(j0)], &xb[size_t(j0)], j1 - j0);
             }
             gemm_b(*lw.down, 0, xb.data(), m.data(), T, I, H);
-            for (int64_t j = 0; j < T * H; ++j)
-                h[size_t(j)] = rndb(h[size_t(j)] + m[size_t(j)]);
+            vadd_rndb(h.data(), m.data(), T * H);
             if (li < L - 1)
                 emit(li + 1);
         }
