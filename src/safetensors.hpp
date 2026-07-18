@@ -221,6 +221,15 @@ namespace st
             ::close(fd);
             if (map_ == MAP_FAILED)
                 throw std::runtime_error("mmap failed: " + path);
+            // perf hints only — no effect on results, harmless where unsupported:
+            // hugepages cut dTLB walks while streaming the weights every forward,
+            // WILLNEED prefaults/readaheads the file on cold page cache
+#ifdef MADV_HUGEPAGE
+            madvise(map_, size_, MADV_HUGEPAGE);
+#endif
+#ifdef MADV_WILLNEED
+            madvise(map_, size_, MADV_WILLNEED);
+#endif
 
             if (size_ < 8)
                 throw std::runtime_error("file too small: " + path);

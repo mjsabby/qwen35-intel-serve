@@ -91,6 +91,7 @@ previous dumps before landing:
 | + AVX-512 bf16→f64 conversion | 0.46 s | 20.7 s | 3.7 s |
 | + 4×2 register-tiled gemm | 0.33 s | 8.7 s | (25 s)* |
 | + MoE parallel-across-experts | 0.36 s | 8.9 s | 2.2 s |
+| + shape-dispatched 5×5 / 8×3 tiles | **0.29 s** | **5.9 s** | **1.6–2.4 s** |
 
 The profile trail (perf, cycles): the 27B was 82% in the gemm dot (2 loads
 per fma = load-port-bound; fixed by the 4×2 tile sharing w/x vector loads —
@@ -100,6 +101,18 @@ exact vectorized `st::to_f64`), then (*) bimodally throttled by ~29 k tiny
 OpenMP regions per forward hitting the GOMP futex-sleep path — fixed by
 parallelizing across hit experts with fully serial inner gemms and a serial
 ascending-expert accumulation, preserving `index_add_` order bit for bit.
+
+Round 2 (perf stat: IPC 0.59 with 239 G L1-dcache misses — every tile load
+missed L1): a shape sweep of the register tile
+((4,2)/(8,2)/(10,2)/(8,3)/(6,4)/(4,5)/(4,6)/(5,5), all bitwise-identical by
+construction) landed on 5×5 for prefill-sized T (25+5+1 zmm registers,
+exactly full) and 8×3 for the tiny-T MoE expert gemms, dispatched by T at
+run time; plus persistent thread-local weight scratch (no per-region
+alloc/memset) and `madvise(MADV_HUGEPAGE|MADV_WILLNEED)` on the weight
+mmaps. L1-dcache misses fell 43 % (239 G → 135 G), dTLB misses 34 %.
+Cross-model page-cache pressure note: 52 GB (27B) + 70 GB (35B) exceed the
+89 GB of RAM, so the first run after switching models refaults the page
+cache and reads 1–2 s slower than the steady state.
 
 ## MTP draft head (oracle vs the hand-built HF-f64 reference)
 

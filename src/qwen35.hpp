@@ -391,15 +391,25 @@ namespace qwen35
     // (identity for bf16-stored tensors in bf16 mode; the from_pretrained load
     // cast otherwise) and each output element is rounded once after the
     // f64 accumulation — nn.Linear semantics with an ideal accumulator.
-    // one 4-row block of the gemm: convert rows [o0, o0+nr), then the
-    // 4x2 register tile over token pairs with dot8 fallbacks on every edge —
+    // gemm register tile shapes. Rows divide the expensive x traffic (each x
+    // cache line is reused by R output rows), columns amortize the w stream;
+    // R*C + C + 1 zmm registers must fit in 32. Zen 5 sweep across
+    // (4,2)/(8,2)/(10,2)/(8,3)/(6,4)/(4,5)/(4,6)/(5,5): 5x5 fastest for
+    // prefill-sized T, 8x3 for the tiny-T MoE expert gemms (C must not exceed
+    // T or the tile never engages; 8 divides the expert row counts). The
+    // shape choice never affects results — every output element keeps dot8's
+    // chain under any tiling (verified bitwise across the whole sweep).
+    constexpr int64_t GEMM_TILE_RMAX = 8; // wbuf rows (max over shapes)
+
+    // one R-row block of the gemm: convert rows [o0, o0+nr), then the RxC
+    // register tile over token groups with dot8 fallbacks on every edge —
     // all paths produce the same bits (each output element keeps dot8's chain)
+    template <int R, int C>
     inline void gemm_rows(const st::Tensor &W, int64_t base, const double *X, double *Y,
                           int64_t T, int64_t in, int64_t out, int64_t o0, int64_t nr,
                           double *wbuf, prec::Dtype dt)
     {
-        const double *wr[4];
-        double tile[8];
+        const double *wr[R];
         for (int64_t r = 0; r < nr; ++r)
         {
             double *w = wbuf + r * in;
@@ -411,23 +421,35 @@ namespace qwen35
         }
         int64_t t = 0;
 #if defined(__AVX512F__)
-        if (nr == 4 && !simd::force_scalar())
-            for (; t + 2 <= T; t += 2)
+        if (nr == R && !simd::force_scalar())
+        {
+            const double *xc[C];
+            double tile[R * C];
+            for (; t + C <= T; t += C)
             {
-                simd::dot8_tile42_avx512(wr, X + t * in, X + (t + 1) * in, in, tile);
-                for (int64_t r = 0; r < 4; ++r)
-                {
-                    Y[t * out + o0 + r] = prec::round_act(dt, tile[r * 2]);
-                    Y[(t + 1) * out + o0 + r] = prec::round_act(dt, tile[r * 2 + 1]);
-                }
+                for (int64_t c = 0; c < C; ++c)
+                    xc[c] = X + (t + c) * in;
+                simd::dot8_tile_avx512<R, C>(wr, xc, in, tile);
+                for (int64_t r = 0; r < R; ++r)
+                    for (int64_t c = 0; c < C; ++c)
+                        Y[(t + c) * out + o0 + r] = prec::round_act(dt, tile[r * C + c]);
             }
-#else
-        (void)tile;
+        }
 #endif
         for (; t < T; ++t) // remainder tokens / short row blocks / scalar mode
             for (int64_t r = 0; r < nr; ++r)
                 Y[t * out + o0 + r] =
                     prec::round_act(dt, simd::dot8(wr[r], X + t * in, in));
+    }
+
+    template <int R, int C>
+    inline void gemm_blocks_serial(const st::Tensor &W, int64_t base, const double *X,
+                                   double *Y, int64_t T, int64_t in, int64_t out,
+                                   double *wbuf, prec::Dtype dt)
+    {
+        for (int64_t ob = 0; ob < (out + R - 1) / R; ++ob)
+            gemm_rows<R, C>(W, base, X, Y, T, in, out, ob * R,
+                            std::min<int64_t>(R, out - ob * R), wbuf, dt);
     }
 
     inline void gemm_slice(const st::Tensor &W, int64_t base, const double *X, double *Y,
@@ -436,27 +458,43 @@ namespace qwen35
     {
 #pragma omp parallel
         {
-            std::vector<double> wbuf(size_t(4 * in));
+            // persistent per-worker scratch: no allocation/zero-fill churn in
+            // the thousands of parallel regions a forward opens
+            static thread_local std::vector<double> wbuf;
+            if (int64_t(wbuf.size()) < GEMM_TILE_RMAX * in)
+                wbuf.resize(size_t(GEMM_TILE_RMAX * in));
             // static measured faster than dynamic here (the dequeue counter
             // costs more than the tail imbalance saves); the assignment of
             // blocks to threads never affects results either way
+            if (T >= 5)
+            {
 #pragma omp for schedule(static)
-            for (int64_t ob = 0; ob < (out + 3) / 4; ++ob)
-                gemm_rows(W, base, X, Y, T, in, out, ob * 4,
-                          std::min<int64_t>(4, out - ob * 4), wbuf.data(), dt);
+                for (int64_t ob = 0; ob < (out + 4) / 5; ++ob)
+                    gemm_rows<5, 5>(W, base, X, Y, T, in, out, ob * 5,
+                                    std::min<int64_t>(5, out - ob * 5), wbuf.data(), dt);
+            }
+            else
+            {
+#pragma omp for schedule(static)
+                for (int64_t ob = 0; ob < (out + 7) / 8; ++ob)
+                    gemm_rows<8, 3>(W, base, X, Y, T, in, out, ob * 8,
+                                    std::min<int64_t>(8, out - ob * 8), wbuf.data(), dt);
+            }
         }
     }
 
     // fully serial gemm for small per-expert problems — no OpenMP region
     // (thousands of tiny regions per MoE forward otherwise thrash the GOMP
-    // barrier/futex path); bitwise-identical to gemm_slice
+    // barrier/futex path); bitwise-identical to gemm_slice. wbuf must hold
+    // GEMM_TILE_RMAX * in doubles.
     inline void gemm_slice_serial(const st::Tensor &W, int64_t base, const double *X,
                                   double *Y, int64_t T, int64_t in, int64_t out,
                                   double *wbuf, prec::Dtype dt)
     {
-        for (int64_t ob = 0; ob < (out + 3) / 4; ++ob)
-            gemm_rows(W, base, X, Y, T, in, out, ob * 4,
-                      std::min<int64_t>(4, out - ob * 4), wbuf, dt);
+        if (T >= 5)
+            gemm_blocks_serial<5, 5>(W, base, X, Y, T, in, out, wbuf, dt);
+        else
+            gemm_blocks_serial<8, 3>(W, base, X, Y, T, in, out, wbuf, dt);
     }
 
     inline void gemm(const st::Tensor &W, const double *X, double *Y, int64_t T, int64_t in,
@@ -1568,7 +1606,7 @@ namespace qwen35
         std::vector<std::vector<double>> dn(static_cast<size_t>(E));
 #pragma omp parallel
         {
-            std::vector<double> Xe, Ag, Au, wbuf(size_t(4 * std::max(H, Im)));
+            std::vector<double> Xe, Ag, Au, wbuf(size_t(GEMM_TILE_RMAX * std::max(H, Im)));
 #pragma omp for schedule(dynamic)
             for (int64_t hi = 0; hi < int64_t(hit.size()); ++hi)
             {

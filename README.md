@@ -37,7 +37,7 @@ token ids.
   reader and JSON parser are built in (~2 kLOC total). Weights stay mmapped in
   bf16 with exact AVX-512 bf16→f64 conversion on the fly; ~52 GB of page
   cache is enough for the 27B — no 210 GB f64 materialization. Warm-cache
-  forward at T≈90 on a Ryzen 9 9950X: 0.36 s (0.8B), 8.9 s (27B), 2.2 s
+  forward at T≈90 on a Ryzen 9 9950X: 0.29 s (0.8B), 5.9 s (27B), ~2 s
   (35B-A3B).
 - **Verified against HF transformers** op for op — see `VERIFICATION.md` for
   the methodology and measured numbers, and `ARCHITECTURE.md` for the
