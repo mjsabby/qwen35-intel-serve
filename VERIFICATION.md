@@ -42,16 +42,19 @@ sides) and `cmp` for the bitwise gates.
 
 Prompt: 91-token chat-templated prompt (89 for the 35B's tokenizer); tiny runs
 use 70 random ids (crossing the 64-position delta-rule chunk boundary).
+Numbers are for the current (8-lane fma) reduction order; the retired
+4-accumulator order measured the same floor (e.g. 0.8B 2.50e-13, 27B
+6.70e-13) — the gate is insensitive to which fixed order is used, as it
+should be.
 
-| checkpoint | logits max abs | mean abs | argmax | top-20 | worst hidden layer |
-|---|---|---|---|---|---|
-| tiny dense (8L, tied) | 8.97e-15 | 9.3e-16 | 70/70 | 100% | 2.0e-14 (final norm) |
-| tiny untied | 1.19e-14 | 8.7e-16 | 70/70 | 100% | — |
-| tiny MoE (8 experts, top-2) | 1.45e-14 | 1.1e-15 | 70/70 | 100% | 2.9e-14 |
-| **Qwen3.5-0.8B** (T=18) | 2.33e-13 | 1.6e-14 | 18/18 | 100% | 2.6e-13 |
-| **Qwen3.5-0.8B** (T=91) | 2.50e-13 | 1.1e-14 | 91/91 | 100% | 2.8e-13 |
-| **Qwen3.6-27B** (T=91) | 6.70e-13 | 1.4e-14 | 91/91 | 100% | 3.0e-12 (layer 63) |
-| **Qwen3.6-35B-A3B** (T=89) | 4.94e-13 | 8.4e-15 | 89/89 | 100% | 6.3e-13 |
+| checkpoint | logits max abs | mean abs | argmax | top-20 |
+|---|---|---|---|---|
+| tiny dense (8L, tied) | 1.00e-14 | 9.1e-16 | 70/70 | 100% |
+| tiny untied | 6.99e-15 | 7.1e-16 | 70/70 | 100% |
+| tiny MoE (8 experts, top-2) | 1.93e-14 | 1.1e-15 | 70/70 | 100% |
+| **Qwen3.5-0.8B** (T=91) | 2.14e-13 | 1.1e-14 | 91/91 | 100% |
+| **Qwen3.6-27B** (T=91) | 5.48e-13 | 1.4e-14 | 91/91 | 100% |
+| **Qwen3.6-35B-A3B** (T=89) | 5.93e-13 | 8.4e-15 | 89/89 | 100% |
 
 Per-layer divergence grows smoothly (e.g. 0.8B: bitwise-exact embedding →
 4e-15 at layer 1 → 3e-14 at layer 23) — the signature of pure
@@ -60,7 +63,7 @@ routing decisions agree at every position of every one of the 40 MoE layers
 (a single flipped expert would blow the table up by ~10 orders).
 
 Cross-check: `--gdn recurrent` (the sequential delta rule, algebraically
-identical to HF's chunked form) agrees with the chunked oracle to 8.0e-15 on
+identical to HF's chunked form) agrees with the chunked oracle to 6.3e-15 on
 the tiny model — two independent formulations of the scan landing on the same
 function.
 
@@ -68,6 +71,18 @@ Determinism: `--threads 1` vs `--threads 32` produce byte-identical
 `logits.bin` (and the binary imports no libm symbols; `make fmath-test`
 measures the FDLIBM ports at ≤1 ulp vs glibc for exp/log/log1p/sin/cos, ≤3
 ulp tanh).
+
+Kernel-path equivalence: the AVX-512 execution of the 8-lane fma reduction
+order (`_mm512_fmadd_pd`) and its scalar execution (`std::fma`, forced with
+`--kernels scalar`) produce **byte-identical** logits, hidden dumps and MTP
+dumps — SIMD lanes are parallel IEEE scalar ops, so the documented order, not
+the ISA, defines the bits. An earlier build of the retired 4-accumulator
+order showed the same property between `-march=native` (AVX-512) and
+`-march=x86-64` (SSE2) compilations. Timings for the switch to the 8-lane
+kernels on a Ryzen 9 9950X (32 threads, T≈90 forward): Qwen3.5-0.8B
+1.68 s → 0.47 s, Qwen3.6-27B 34.2 s → 20.3 s, Qwen3.6-35B-A3B
+98.2 s → 85.5 s (the MoE run is dominated by streaming 70 GB of expert
+weights, not by the dots).
 
 ## MTP draft head (oracle vs the hand-built HF-f64 reference)
 
@@ -79,12 +94,12 @@ sequence jointly:
 
 | checkpoint | draft logits max abs | draft tokens (8 greedy steps) |
 |---|---|---|
-| tiny dense | 1.83e-15 | identical |
+| tiny dense | 2.83e-15 | identical (6 steps) |
 | tiny MoE | 2.11e-15 | identical (6 steps) |
-| tiny untied | 2.33e-15 | identical (6 steps) |
-| **Qwen3.5-0.8B** | 1.06e-13 | identical |
-| **Qwen3.6-27B** | 1.66e-13 | identical |
-| **Qwen3.6-35B-A3B** | 7.82e-14 | identical |
+| tiny untied | 3.50e-15 | identical (6 steps) |
+| **Qwen3.5-0.8B** | 1.13e-13 | identical |
+| **Qwen3.6-27B** | 1.35e-13 | identical |
+| **Qwen3.6-35B-A3B** | 7.11e-14 | identical |
 
 ## The stock-HF-f64 quirk gap (why "pure" is the contract)
 

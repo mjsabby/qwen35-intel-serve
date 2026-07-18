@@ -165,17 +165,7 @@ namespace qwen35
                     const double *q = &Q[size_t((t * nq + h) * D)];
                     for (int64_t tk = 0; tk <= r0 + t; ++tk)
                     {
-                        const double *k = &Kc[size_t((tk * nkv + g) * D)];
-                        double a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-                        int64_t d = 0;
-                        for (; d + 4 <= D; d += 4)
-                        {
-                            a0 += q[d] * k[d];
-                            a1 += q[d + 1] * k[d + 1];
-                            a2 += q[d + 2] * k[d + 2];
-                            a3 += q[d + 3] * k[d + 3];
-                        }
-                        double sc = (a0 + a1) + (a2 + a3);
+                        double sc = simd::dot8(q, &Kc[size_t((tk * nkv + g) * D)], D);
                         if (lp && !attn_flash)
                             sc = prec::round_act(dt, prec::round_act(dt, sc) * scaling);
                         else

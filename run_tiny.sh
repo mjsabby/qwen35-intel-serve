@@ -34,6 +34,10 @@ $PY py/ref_forward.py --model tiny_model --ids $IDS --out out/ref_fl --pure --dt
 ./qwen35-oracle --model tiny_model --ids $IDS --out out/cpp_fl --dtype bf16 --attn flash >/dev/null 2>&1
 cmp out/ref_fl/logits.bin out/cpp_fl/logits.bin && echo "flash BITWISE OK"
 
+echo "=== AVX-512 vs scalar kernel path (same 8-lane fma order) ==="
+./qwen35-oracle --model tiny_model --ids $IDS --out out/ksc --kernels scalar --mtp --draft 6 >/dev/null 2>&1
+cmp out/cpp_tiny_model/logits.bin out/ksc/logits.bin && cmp out/cpp_tiny_model/mtp/logits.bin out/ksc/mtp/logits.bin && echo "KERNEL-PATH BITWISE OK"
+
 echo "=== recurrent-GDN cross-check + thread determinism ==="
 ./qwen35-oracle --model tiny_model --ids $IDS --out out/cpp_rec --gdn recurrent >/dev/null 2>&1
 $PY py/diff_logits.py out/cpp_tiny_model out/cpp_rec --assert-max-abs 1e-12 | grep "max abs"

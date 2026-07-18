@@ -9,6 +9,7 @@
 // are bitwise reproducible.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -16,12 +17,14 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "fmath.hpp"
 #include "hf.hpp"
 #include "rounding.hpp"
 #include "safetensors.hpp"
+#include "simd.hpp"
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -380,13 +383,14 @@ namespace qwen35
 
     // Y[t,o] = sum_i W[o,i] * X[t,i].  W is a checkpoint tensor [out,in]
     // (bf16/f32), converted to f64 row by row. Parallel over output rows only;
-    // the reduction per output element is sequential with a fixed 4-accumulator
-    // pattern -> deterministic.
+    // the reduction per output element is simd::dot8 — the fixed 8-lane
+    // fma-blocked order (AVX-512 or its bit-identical scalar execution) ->
+    // deterministic across thread counts, ISAs and platforms.
     //
     // dt != F64: weights are rounded to the storage dtype after conversion
     // (identity for bf16-stored tensors in bf16 mode; the from_pretrained load
     // cast otherwise) and each output element is rounded once after the
-    // exact-f64 accumulation — nn.Linear semantics with an ideal accumulator.
+    // f64 accumulation — nn.Linear semantics with an ideal accumulator.
     inline void gemm_slice(const st::Tensor &W, int64_t base, const double *X, double *Y,
                            int64_t T, int64_t in, int64_t out,
                            prec::Dtype dt = prec::Dtype::F64)
@@ -402,23 +406,8 @@ namespace qwen35
                     for (int64_t i = 0; i < in; ++i)
                         wrow[size_t(i)] = prec::round_act(dt, wrow[size_t(i)]);
                 for (int64_t t = 0; t < T; ++t)
-                {
-                    const double *x = X + t * in;
-                    double a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-                    int64_t i = 0;
-                    for (; i + 4 <= in; i += 4)
-                    {
-                        a0 += wrow[size_t(i)] * x[i];
-                        a1 += wrow[size_t(i + 1)] * x[i + 1];
-                        a2 += wrow[size_t(i + 2)] * x[i + 2];
-                        a3 += wrow[size_t(i + 3)] * x[i + 3];
-                    }
-                    double tail = 0;
-                    for (; i < in; ++i)
-                        tail += wrow[size_t(i)] * x[i];
-                    const double acc = ((a0 + a1) + (a2 + a3)) + tail;
-                    Y[t * out + o] = prec::round_act(dt, acc);
-                }
+                    Y[t * out + o] =
+                        prec::round_act(dt, simd::dot8(wrow.data(), X + t * in, in));
             }
         }
     }
@@ -746,10 +735,26 @@ namespace qwen35
                                  int64_t dk, int64_t dv, Real *out, Rnd rnd)
     {
         constexpr int64_t C = 64; // HF chunk_size
+        // dk-dot reductions use the oracle's fixed 8-lane fma order on the f64
+        // paths; the f32 compat scan keeps its original sequential-float order
+        auto dot = [](const Real *a, const Real *b, int64_t nn) -> Real
+        {
+            if constexpr (std::is_same_v<Real, double>)
+                return simd::dot8(a, b, nn);
+            else
+            {
+                Real acc = 0;
+                for (int64_t d = 0; d < nn; ++d)
+                    acc += a[d] * b[d];
+                return acc;
+            }
+        };
         std::vector<Real> S(size_t(dk * dv), Real(0));
         std::vector<Real> gc(C), gexp(C), dec(C * C), Tm(C * C), U(C * dv), kcd(C * dk);
         std::vector<Real> kbeta(C * dk), vbeta(C * dv), attnc(C * C), vnew(C * dv);
         std::vector<Real> kbg(C * dk), qg(C * dk), kw(C * dk), row(C);
+        std::vector<Real> acc_e(size_t(std::max(dv, dk))), acc2_e(static_cast<size_t>(dv)),
+            Sadd(size_t(dk * dv));
 
         for (int64_t c0 = 0; c0 < T; c0 += C)
         {
@@ -790,73 +795,101 @@ namespace qwen35
                         Tm[size_t(i * C + j)] = Real(0);
                         continue;
                     }
-                    Real acc = 0;
-                    for (int64_t d = 0; d < dk; ++d)
-                        acc += kbeta[size_t(i * dk + d)] * k[(c0 + j) * dk + d];
+                    const Real acc = dot(&kbeta[size_t(i * dk)], &k[(c0 + j) * dk], dk);
                     Tm[size_t(i * C + j)] = rnd(-(rnd(rnd(acc) * dec[size_t(i * C + j)])));
                 }
             // forward substitution (L293-296): row_i += row_i . Tm[:i,:i]
+            // (j-outer form; per-col order over j is unchanged)
             for (int64_t i = 1; i < n; ++i)
             {
                 for (int64_t col = 0; col < i; ++col)
+                    row[size_t(col)] = 0;
+                for (int64_t j = 0; j < i; ++j)
                 {
-                    Real acc = 0;
-                    for (int64_t j = 0; j < i; ++j)
-                        acc += rnd(Tm[size_t(i * C + j)] * Tm[size_t(j * C + col)]);
-                    row[size_t(col)] = rnd(Tm[size_t(i * C + col)] + rnd(acc));
+                    const Real rj = Tm[size_t(i * C + j)];
+                    for (int64_t col = 0; col < i; ++col)
+                        row[size_t(col)] += rnd(rj * Tm[size_t(j * C + col)]);
                 }
                 for (int64_t col = 0; col < i; ++col)
-                    Tm[size_t(i * C + col)] = row[size_t(col)];
+                    Tm[size_t(i * C + col)] =
+                        rnd(Tm[size_t(i * C + col)] + rnd(row[size_t(col)]));
             }
             for (int64_t i = 0; i < n; ++i)
                 Tm[size_t(i * C + i)] = rnd(Tm[size_t(i * C + i)] + Real(1)); // + I (L297)
             // U = Tm @ v_beta; k_cumdecay = Tm @ (k_beta * exp(gc)) (L298-299)
+            // (j-outer; per-element order over j unchanged, contiguous inner)
             for (int64_t i = 0; i < n; ++i)
             {
                 for (int64_t e = 0; e < dv; ++e)
+                    acc_e[size_t(e)] = 0;
+                for (int64_t j = 0; j <= i; ++j)
                 {
-                    Real acc = 0;
-                    for (int64_t j = 0; j <= i; ++j)
-                        acc += Tm[size_t(i * C + j)] * vbeta[size_t(j * dv + e)];
-                    U[size_t(i * dv + e)] = rnd(acc);
+                    const Real tij = Tm[size_t(i * C + j)];
+                    const Real *vb = &vbeta[size_t(j * dv)];
+                    for (int64_t e = 0; e < dv; ++e)
+                        acc_e[size_t(e)] += tij * vb[e];
+                }
+                for (int64_t e = 0; e < dv; ++e)
+                    U[size_t(i * dv + e)] = rnd(acc_e[size_t(e)]);
+                for (int64_t d = 0; d < dk; ++d)
+                    acc_e[size_t(d)] = 0;
+                for (int64_t j = 0; j <= i; ++j)
+                {
+                    const Real tij = Tm[size_t(i * C + j)];
+                    const Real *kb = &kbg[size_t(j * dk)];
+                    for (int64_t d = 0; d < dk; ++d)
+                        acc_e[size_t(d)] += tij * kb[d];
                 }
                 for (int64_t d = 0; d < dk; ++d)
-                {
-                    Real acc = 0;
-                    for (int64_t j = 0; j <= i; ++j)
-                        acc += Tm[size_t(i * C + j)] * kbg[size_t(j * dk + d)];
-                    kcd[size_t(i * dk + d)] = rnd(acc);
-                }
+                    kcd[size_t(i * dk + d)] = rnd(acc_e[size_t(d)]);
             }
             // attn_c[i][j] = (q_i . k_j) * decay[i][j], j <= i (L311)
             for (int64_t i = 0; i < n; ++i)
                 for (int64_t j = 0; j <= i; ++j)
                 {
-                    Real acc = 0;
-                    for (int64_t d = 0; d < dk; ++d)
-                        acc += q[(c0 + i) * dk + d] * k[(c0 + j) * dk + d];
+                    const Real acc = dot(&q[(c0 + i) * dk], &k[(c0 + j) * dk], dk);
                     attnc[size_t(i * C + j)] = rnd(rnd(acc) * dec[size_t(i * C + j)]);
                 }
             // v_new = U - k_cumdecay @ S (L312-313); out (L314-315)
+            // (d-/j-outer; per-element reduction orders unchanged)
+            for (int64_t i = 0; i < n; ++i)
+            {
+                for (int64_t e = 0; e < dv; ++e)
+                    acc_e[size_t(e)] = 0;
+                for (int64_t d = 0; d < dk; ++d)
+                {
+                    const Real kc = kcd[size_t(i * dk + d)];
+                    const Real *Sr = &S[size_t(d * dv)];
+                    for (int64_t e = 0; e < dv; ++e)
+                        acc_e[size_t(e)] += kc * Sr[e];
+                }
+                for (int64_t e = 0; e < dv; ++e)
+                    vnew[size_t(i * dv + e)] =
+                        rnd(U[size_t(i * dv + e)] - rnd(acc_e[size_t(e)]));
+            }
             for (int64_t i = 0; i < n; ++i)
             {
                 for (int64_t e = 0; e < dv; ++e)
                 {
-                    Real acc = 0;
-                    for (int64_t d = 0; d < dk; ++d)
-                        acc += kcd[size_t(i * dk + d)] * S[size_t(d * dv + e)];
-                    vnew[size_t(i * dv + e)] = rnd(U[size_t(i * dv + e)] - rnd(acc));
+                    acc_e[size_t(e)] = 0;
+                    acc2_e[size_t(e)] = 0;
+                }
+                for (int64_t d = 0; d < dk; ++d)
+                {
+                    const Real qgd = qg[size_t(i * dk + d)];
+                    const Real *Sr = &S[size_t(d * dv)];
+                    for (int64_t e = 0; e < dv; ++e)
+                        acc_e[size_t(e)] += qgd * Sr[e];
+                }
+                for (int64_t j = 0; j <= i; ++j)
+                {
+                    const Real aij = attnc[size_t(i * C + j)];
+                    const Real *vn = &vnew[size_t(j * dv)];
+                    for (int64_t e = 0; e < dv; ++e)
+                        acc2_e[size_t(e)] += aij * vn[e];
                 }
                 for (int64_t e = 0; e < dv; ++e)
-                {
-                    Real inter = 0;
-                    for (int64_t d = 0; d < dk; ++d)
-                        inter += qg[size_t(i * dk + d)] * S[size_t(d * dv + e)];
-                    Real intra = 0;
-                    for (int64_t j = 0; j <= i; ++j)
-                        intra += attnc[size_t(i * C + j)] * vnew[size_t(j * dv + e)];
-                    out[(c0 + i) * dv + e] = rnd(rnd(inter) + rnd(intra));
-                }
+                    out[(c0 + i) * dv + e] = rnd(rnd(acc_e[size_t(e)]) + rnd(acc2_e[size_t(e)]));
             }
             // state update (L316-319): S = S*exp(g_last) + (k * exp(g_last - gc))^T @ v_new
             const Real gl = gc[size_t(n - 1)];
@@ -867,15 +900,21 @@ namespace qwen35
                 for (int64_t d = 0; d < dk; ++d)
                     kw[size_t(j * dk + d)] = rnd(k[(c0 + j) * dk + d] * wj);
             }
-            for (int64_t d = 0; d < dk; ++d)
-                for (int64_t e = 0; e < dv; ++e)
+            for (int64_t x = 0; x < dk * dv; ++x)
+                Sadd[size_t(x)] = 0;
+            for (int64_t j = 0; j < n; ++j)
+            {
+                const Real *vn = &vnew[size_t(j * dv)];
+                for (int64_t d = 0; d < dk; ++d)
                 {
-                    Real acc = 0;
-                    for (int64_t j = 0; j < n; ++j)
-                        acc += kw[size_t(j * dk + d)] * vnew[size_t(j * dv + e)];
-                    S[size_t(d * dv + e)] =
-                        rnd(rnd(S[size_t(d * dv + e)] * glexp) + rnd(acc));
+                    const Real kwd = kw[size_t(j * dk + d)];
+                    Real *Sa = &Sadd[size_t(d * dv)];
+                    for (int64_t e = 0; e < dv; ++e)
+                        Sa[e] += kwd * vn[e];
                 }
+            }
+            for (int64_t x = 0; x < dk * dv; ++x)
+                S[size_t(x)] = rnd(rnd(S[size_t(x)] * glexp) + rnd(Sadd[size_t(x)]));
         }
     }
 
@@ -1037,17 +1076,7 @@ namespace qwen35
                 double mx = -HUGE_VAL;
                 for (int64_t tk = 0; tk <= tq; ++tk)
                 {
-                    const double *k = &s.K[size_t((tk * nkv + g) * D)];
-                    double a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-                    int64_t d = 0;
-                    for (; d + 4 <= D; d += 4)
-                    {
-                        a0 += q[d] * k[d];
-                        a1 += q[d + 1] * k[d + 1];
-                        a2 += q[d + 2] * k[d + 2];
-                        a3 += q[d + 3] * k[d + 3];
-                    }
-                    double sc = (a0 + a1) + (a2 + a3);
+                    double sc = simd::dot8(q, &s.K[size_t((tk * nkv + g) * D)], D);
                     if (lp && !attn_flash) // eager: matmul out and *scaling materialize
                         sc = prec::round_act(dt, prec::round_act(dt, sc) * scaling);
                     else

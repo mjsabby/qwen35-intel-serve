@@ -207,10 +207,20 @@ tokens jointly.
 
 The oracle is **pure IEEE f64 end to end**: BF16/F32 weights are converted
 exactly, every intermediate is computed in f64, and every reduction has a
-**fixed, thread-count-independent order** (parallelism only across output
-rows / heads / positions; each dot product is sequential with a fixed
-4-accumulator pattern; the delta-rule scan is sequential per head; compiled
-with `-ffp-contract=off`, no fast-math).
+**fixed, thread-count- and ISA-independent order** (parallelism only across
+output rows / heads / positions; the delta-rule scan is sequential per head;
+compiled with `-ffp-contract=off`, no fast-math). GEMM-class reductions —
+linear-layer dots, attention q·k scores, the delta-rule's dk-dots — use the
+8-lane fma-blocked order of `src/simd.hpp`: lane l accumulates elements
+i ≡ l (mod 8) via IEEE fused multiply-add, lanes combine in the fixed tree
+`((l0+l1)+(l2+l3)) + ((l4+l5)+(l6+l7))`, plus a sequential fma tail. The
+AVX-512 execution (`vfmaddpd zmm`) and the scalar execution (`std::fma`,
+selected by `--kernels scalar` or on machines without AVX-512) perform the
+same abstract op sequence and are **bitwise identical**. The delta-rule's
+per-output-element accumulations over chunk positions/state rows keep their
+sequential ascending order (loops are merely interchanged for contiguous
+access — bitwise-neutral), and norm/softmax/l2norm/conv reductions keep
+their original sequential or 4-accumulator orders.
 
 Stock HF, even when run in f64, rounds these through f32 (hard-coded casts):
 RMSNorm internals (both kinds), RoPE tables, the eager attention softmax, the

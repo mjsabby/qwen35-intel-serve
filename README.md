@@ -19,14 +19,20 @@ token ids.
 - **Pure IEEE f64 end to end.** BF16/F32 checkpoint weights are converted
   exactly (both ⊂ f64); every intermediate — norms, RoPE tables, attention
   softmax, the DeltaNet scan, activations — is computed in f64.
-- **Bitwise deterministic and libm-free.** The binary imports no math-library
-  functions (`nm -D` shows none): `exp/log/log1p/pow/sin/cos/tanh` are
-  fixed-constant FDLIBM-derived implementations in `src/fmath.hpp` built from
-  exactly-rounded IEEE ops only (+,−,×,÷, hardware sqrt/fma), ≤1 ulp for
-  exp/log/log1p/sin/cos (measured against glibc; `make fmath-test`). Every
-  reduction has a fixed order independent of thread count; compiled with
-  `-ffp-contract=off`, no fast-math. Same inputs ⇒ same bits on **any**
-  IEEE-754 platform, independent of glibc/SLEEF versions.
+- **Bitwise deterministic, AVX-512-accelerated, libm-free.** The binary
+  imports no math-library functions (`nm -D` shows none):
+  `exp/log/log1p/pow/sin/cos/tanh` are fixed-constant FDLIBM-derived
+  implementations in `src/fmath.hpp` built from exactly-rounded IEEE ops only
+  (+,−,×,÷, hardware sqrt/fma), ≤1 ulp for exp/log/log1p/sin/cos (measured
+  against glibc; `make fmath-test`). GEMM-class reductions (linear layers,
+  attention scores, delta-rule matmuls) use a fixed **8-lane fma-blocked
+  order** (`src/simd.hpp`) executed either with AVX-512 `vfmaddpd` or with
+  scalar `std::fma` — the *same* abstract IEEE op sequence, so both paths are
+  bitwise identical (`--kernels scalar` proves it); norm/softmax reductions
+  keep their sequential order. Every reduction order is independent of thread
+  count and ISA; compiled with `-ffp-contract=off`, no fast-math. Same inputs
+  ⇒ same bits on **any** IEEE-754 platform, with or without AVX-512,
+  independent of glibc/SLEEF versions.
 - **No dependencies.** Local HuggingFace cache resolver, safetensors mmap
   reader and JSON parser are built in (~2 kLOC total). Weights stay mmapped in
   bf16; ~52 GB of page cache is enough for the 27B — no 210 GB f64

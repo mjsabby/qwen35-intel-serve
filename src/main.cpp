@@ -71,6 +71,8 @@ namespace
                 "                     [--dtype f64|bf16|f16]  (storage dtype; default f64)\n"
                 "                     [--attn eager|flash]    (dtype!=f64: S/P materialization)\n"
                 "                     [--gdn chunked|recurrent] (delta-rule form; default HF's chunked)\n"
+                "                     [--kernels auto|scalar] (force the scalar execution of the\n"
+                "                                              8-lane fma reduction order; same bits)\n"
                 "                     [--mtp] [--draft N]     (in-checkpoint MTP head drafting)\n"
                 "  --model     snapshot directory, or repo id resolved via the local HF cache\n"
                 "  --ids       comma/space separated token ids, or a file containing them\n"
@@ -82,7 +84,7 @@ namespace
 int main(int argc, char **argv)
 {
     std::string model, ids_spec, out_dir, revision = "main";
-    std::string dtype_s = "f64", attn_s = "eager", gdn_s = "chunked";
+    std::string dtype_s = "f64", attn_s = "eager", gdn_s = "chunked", kernels_s = "auto";
     bool dump_hidden = false, hf_f32_compat = false, run_mtp = false;
     int threads = 0, topk = 5;
     int64_t n_draft = 8;
@@ -124,6 +126,8 @@ int main(int argc, char **argv)
             attn_s = next();
         else if (a == "--gdn")
             gdn_s = next();
+        else if (a == "--kernels")
+            kernels_s = next();
         else
         {
             fprintf(stderr, "unknown arg: %s\n", a.c_str());
@@ -140,6 +144,13 @@ int main(int argc, char **argv)
     if (threads > 0)
         omp_set_num_threads(threads);
 #endif
+    if (kernels_s == "scalar")
+        simd::force_scalar() = true;
+    else if (kernels_s != "auto")
+    {
+        fprintf(stderr, "unknown --kernels: %s (want auto|scalar)\n", kernels_s.c_str());
+        return 2;
+    }
 
     try
     {
