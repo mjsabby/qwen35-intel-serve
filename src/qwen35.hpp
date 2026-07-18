@@ -423,20 +423,23 @@ namespace qwen35
 #if defined(__AVX512F__)
         if (nr == R && !simd::force_scalar())
         {
-            const double *xc[C];
-            double tile[R * C];
-            for (; t + C <= T; t += C)
-            {
-                for (int64_t c = 0; c < C; ++c)
-                    xc[c] = X + (t + c) * in;
-                simd::dot8_tile_avx512<R, C>(wr, xc, in, tile);
-                for (int64_t r = 0; r < R; ++r)
-                    for (int64_t c = 0; c < C; ++c)
-                        Y[(t + c) * out + o0 + r] = prec::round_act(dt, tile[r * C + c]);
-            }
+            // i-panel-blocked whole-block driver: w panel L1-resident across
+            // token groups, accumulators parked between panels — bitwise-
+            // identical to per-group dot8 tiles (see simd.hpp)
+            static thread_local std::vector<double> park, res;
+            const int64_t ngroups = (T + C - 1) / C;
+            if (int64_t(park.size()) < ngroups * R * C * 8)
+                park.resize(size_t(ngroups * R * C * 8));
+            if (int64_t(res.size()) < R * T)
+                res.resize(size_t(R * T));
+            simd::dot8_block_panel_avx512<R, C>(wr, X, T, in, res.data(), park.data());
+            for (int64_t r = 0; r < R; ++r)
+                for (int64_t tt = 0; tt < T; ++tt)
+                    Y[tt * out + o0 + r] = prec::round_act(dt, res[size_t(r * T + tt)]);
+            t = T;
         }
 #endif
-        for (; t < T; ++t) // remainder tokens / short row blocks / scalar mode
+        for (; t < T; ++t) // short row blocks / scalar mode
             for (int64_t r = 0; r < nr; ++r)
                 Y[t * out + o0 + r] =
                     prec::round_act(dt, simd::dot8(wr[r], X + t * in, in));

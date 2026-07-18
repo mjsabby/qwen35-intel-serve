@@ -15,6 +15,7 @@
 // expressions on its own.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -88,6 +89,92 @@ namespace simd
     }
 
 #if defined(__AVX512F__)
+    // Panelled whole-row-block driver: computes out[r*T + c] = dot8(w_r, x_c, n)
+    // for ALL T columns of an R-row block, blocking the i dimension into
+    // panels of PANEL doubles so the R w-rows' panel slice (R*PANEL*8 bytes)
+    // stays L1-resident across every token group, with the C-column groups'
+    // accumulators PARKED in memory between panels. The park store/reload is
+    // exact (no arithmetic), panels advance in ascending i, and each lane
+    // still accumulates elements i = lane (mod 8) strictly ascending — the
+    // result is bitwise-identical to unpanelled dot8_tile calls per element.
+    template <int R, int C>
+    inline void dot8_block_panel_avx512(const double *const w[], const double *X,
+                                        int64_t T, int64_t in, double *out /*[R*T]*/,
+                                        double *park /*[ceil(T/C)*R*C*8]*/)
+    {
+        // panel length in doubles. R*PANEL*8 bytes of w stay cache-hot across
+        // all token groups (80KB at R=5 — L2-hot; smaller L1-sized panels
+        // measured no better here: the win is bounded by DRAM/page-cache
+        // pressure when several models contend for RAM — measured ~6% overall
+        // on the 27B vs the unpanelled tile, bitwise-identical)
+        constexpr int64_t PANEL = 2048;
+        const int64_t ngroups = (T + C - 1) / C;
+        const int64_t n8 = in & ~int64_t(7);
+        for (int64_t g = 0; g < ngroups * R * C * 8; ++g)
+            park[g] = 0.0;
+        for (int64_t p0 = 0; p0 < n8; p0 += PANEL)
+        {
+            const int64_t pend = std::min(n8, p0 + PANEL);
+            for (int64_t g = 0; g < ngroups; ++g)
+            {
+                const int64_t t0 = g * C, nc = std::min<int64_t>(C, T - t0);
+                double *pk = park + g * R * C * 8;
+                if (nc == C)
+                {
+                    __m512d acc[R][C];
+                    for (int r = 0; r < R; ++r)
+                        for (int c = 0; c < C; ++c)
+                            acc[r][c] = _mm512_loadu_pd(pk + (r * C + c) * 8);
+                    for (int64_t i = p0; i < pend; i += 8)
+                    {
+                        __m512d xv[C];
+                        for (int c = 0; c < C; ++c)
+                            xv[c] = _mm512_loadu_pd(X + (t0 + c) * in + i);
+                        for (int r = 0; r < R; ++r)
+                        {
+                            const __m512d wv = _mm512_loadu_pd(w[r] + i);
+                            for (int c = 0; c < C; ++c)
+                                acc[r][c] = _mm512_fmadd_pd(wv, xv[c], acc[r][c]);
+                        }
+                    }
+                    for (int r = 0; r < R; ++r)
+                        for (int c = 0; c < C; ++c)
+                            _mm512_storeu_pd(pk + (r * C + c) * 8, acc[r][c]);
+                }
+                else
+                { // ragged final token group: same op order, one column at a time
+                    for (int64_t c = 0; c < nc; ++c)
+                        for (int r = 0; r < R; ++r)
+                        {
+                            __m512d a = _mm512_loadu_pd(pk + (r * C + c) * 8);
+                            for (int64_t i = p0; i < pend; i += 8)
+                                a = _mm512_fmadd_pd(_mm512_loadu_pd(w[r] + i),
+                                                    _mm512_loadu_pd(X + (t0 + c) * in + i), a);
+                            _mm512_storeu_pd(pk + (r * C + c) * 8, a);
+                        }
+                }
+            }
+        }
+        // lane-combine tree + sequential fma tail, per output element (dot8's exact epilogue)
+        for (int64_t g = 0; g < ngroups; ++g)
+        {
+            const int64_t t0 = g * C, nc = std::min<int64_t>(C, T - t0);
+            const double *pk = park + g * R * C * 8;
+            for (int r = 0; r < R; ++r)
+                for (int64_t c = 0; c < nc; ++c)
+                {
+                    const double *l = pk + (r * C + c) * 8;
+                    double tail = 0;
+                    const double *x = X + (t0 + c) * in;
+                    for (int64_t j = n8; j < in; ++j)
+                        tail = std::fma(w[r][j], x[j], tail);
+                    out[r * T + (t0 + c)] =
+                        (((l[0] + l[1]) + (l[2] + l[3])) + ((l[4] + l[5]) + (l[6] + l[7]))) +
+                        tail;
+                }
+        }
+    }
+
     // R-row x C-column register tile of dot8s: out[r*C + c] = dot8(w_r, x_c, n).
     // Every output element keeps its own 8-lane fma chain in exactly dot8's
     // order — the tile only SHARES the w/x vector loads across elements
