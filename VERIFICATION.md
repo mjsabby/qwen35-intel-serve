@@ -1,0 +1,150 @@
+# Verification
+
+The oracle's correctness claim is: **it computes exactly the model function
+that transformers 5.13.0 defines for `qwen3_5` / `qwen3_5_moe`, at f64
+precision** — where "exactly" means agreement with HF's own code at the f64
+accumulation-order floor (the irreducible noise from summing the same terms in
+a different fixed order), and for `--dtype bf16|f16`, **bitwise** agreement
+with a rounding-instrumented HF reference.
+
+## Methodology
+
+Three reference configurations of `py/ref_forward.py`, all executing HF's own
+modules (formulas and op order are HF's; only precision handling is patched):
+
+1. **patched HF-f64** (`--pure`): stock HF with its hard-coded f32 casts
+   lifted to f64. Sites for this architecture: RMSNorm internals (both the
+   `(1+w)` kind and the gated kind incl. its `silu(gate.to(f32))`), RoPE
+   tables/trig, the eager attention softmax, the gated-DeltaNet scan
+   (`torch_chunk_gated_delta_rule`'s `.to(float32)` on q/k/v/β/g), the
+   `A_log.float()`/`a.float()` casts in the decay computation, and the MoE
+   router's `softmax(dtype=torch.float)`. This is a **precision-only** patch —
+   the correctness gate.
+2. **stock HF-f64** (no flags): unpatched — measures the quirk gap those f32
+   casts introduce.
+3. **instrumented HF-lp** (`--pure --dtype bf16|f16`): the model runs in f64
+   with explicit rounding to the storage dtype inserted at exactly the tensor
+   materialization points of a stock low-precision run (f32-forced regions
+   round each op to f32), mirroring `src/qwen35.hpp`'s `--dtype` hooks op for
+   op. The bitwise gate for the oracle's low-precision modes.
+
+Tiny checkpoints (`py/make_tiny.py`, saved through transformers itself so the
+on-disk layout matches the real ones, incl. the appended `mtp.*` tensors)
+exercise every feature at miniature scale; the real checkpoints are then
+verified with `--load full` (0.8B) / `--load streamed` (27B, 35B — skeleton on
+meta, weights materialized layer-by-layer in f64).
+
+All comparisons: `py/diff_logits.py` (max/mean abs, rel, per-position argmax,
+top-20 overlap, per-layer hidden divergence tables via `--dump-hidden` on both
+sides) and `cmp` for the bitwise gates.
+
+## Pure-f64 correctness gate (oracle vs patched HF-f64)
+
+Prompt: 91-token chat-templated prompt (89 for the 35B's tokenizer); tiny runs
+use 70 random ids (crossing the 64-position delta-rule chunk boundary).
+
+| checkpoint | logits max abs | mean abs | argmax | top-20 | worst hidden layer |
+|---|---|---|---|---|---|
+| tiny dense (8L, tied) | 8.97e-15 | 9.3e-16 | 70/70 | 100% | 2.0e-14 (final norm) |
+| tiny untied | 1.19e-14 | 8.7e-16 | 70/70 | 100% | — |
+| tiny MoE (8 experts, top-2) | 1.45e-14 | 1.1e-15 | 70/70 | 100% | 2.9e-14 |
+| **Qwen3.5-0.8B** (T=18) | 2.33e-13 | 1.6e-14 | 18/18 | 100% | 2.6e-13 |
+| **Qwen3.5-0.8B** (T=91) | 2.50e-13 | 1.1e-14 | 91/91 | 100% | 2.8e-13 |
+| **Qwen3.6-27B** (T=91) | 6.70e-13 | 1.4e-14 | 91/91 | 100% | 3.0e-12 (layer 63) |
+| **Qwen3.6-35B-A3B** (T=89) | 4.94e-13 | 8.4e-15 | 89/89 | 100% | 6.3e-13 |
+
+Per-layer divergence grows smoothly (e.g. 0.8B: bitwise-exact embedding →
+4e-15 at layer 1 → 3e-14 at layer 23) — the signature of pure
+accumulation-order noise, no broken op. On the 35B, all 256-expert top-8
+routing decisions agree at every position of every one of the 40 MoE layers
+(a single flipped expert would blow the table up by ~10 orders).
+
+Cross-check: `--gdn recurrent` (the sequential delta rule, algebraically
+identical to HF's chunked form) agrees with the chunked oracle to 8.0e-15 on
+the tiny model — two independent formulations of the scan landing on the same
+function.
+
+Determinism: `--threads 1` vs `--threads 32` produce byte-identical
+`logits.bin` (and the binary imports no libm symbols; `make fmath-test`
+measures the FDLIBM ports at ≤1 ulp vs glibc for exp/log/log1p/sin/cos, ≤3
+ulp tanh).
+
+## MTP draft head (oracle vs the hand-built HF-f64 reference)
+
+transformers has no MTP module; the reference (in `ref_forward.py --mtp`)
+builds the head from the checkpoint's `mtp.*` tensors out of HF's own
+(patched) classes and follows llama.cpp's draft-mtp pairing (see
+ARCHITECTURE.md). Gates compare per-step draft logits and the greedy token
+sequence jointly:
+
+| checkpoint | draft logits max abs | draft tokens (8 greedy steps) |
+|---|---|---|
+| tiny dense | 1.83e-15 | identical |
+| tiny MoE | 2.11e-15 | identical (6 steps) |
+| tiny untied | 2.33e-15 | identical (6 steps) |
+| **Qwen3.5-0.8B** | 1.06e-13 | identical |
+| **Qwen3.6-27B** | 1.66e-13 | identical |
+| **Qwen3.6-35B-A3B** | 7.82e-14 | identical |
+
+## The stock-HF-f64 quirk gap (why "pure" is the contract)
+
+vs stock unpatched HF-f64 (its f32 casts in place):
+
+| pair | logits max abs | argmax |
+|---|---|---|
+| tiny: stock-f64 vs pure oracle | 4.26e-06 | 70/70 |
+| tiny: stock-f64 vs `--hf-f32-compat` oracle | 4.84e-06 | 70/70 |
+| 0.8B: stock-f64 vs pure oracle | 1.28e-05 | 91/91 |
+
+The gap is dominated by the f32 delta-rule scan (48 of 64 layers on the 27B
+run through it). The measured caveat from the gemma oracle carries over
+verbatim: `--hf-f32-compat` does **not** land closer to stock than the pure
+oracle does, because "stock f32 numerics" is a noise cloud set by torch's
+SLEEF ulps and vectorized f32 reduction orders that no independent
+implementation reproduces bit-for-bit. Pure f64 remains the default and the
+verified contract.
+
+## Low-precision (`--dtype`) bitwise gate
+
+Oracle `--dtype` vs the instrumented HF reference (`--pure --dtype …`),
+compared with `cmp` (zero differing bytes required):
+
+| configuration | logits | hidden dumps |
+|---|---|---|
+| tiny dense, bf16 eager | **bitwise** | **bitwise** (all 9) |
+| tiny dense, f16 eager | **bitwise** | — |
+| tiny dense, bf16 `--attn flash` | **bitwise** | — |
+| tiny MoE, bf16 eager | **bitwise** | — |
+| **Qwen3.5-0.8B**, bf16 eager (T=91) | **bitwise** | — |
+
+Both sides compute exact f64 between materialization points, so the only
+divergence channel is f64 reduction-order noise crossing a storage-grid
+rounding boundary — measured zero occurrences above.
+
+Gap to **stock torch bf16** (`from_pretrained(dtype=bfloat16)`, eager) — the
+floor separating any two correct bf16 implementations (`py/diff_lp.py`):
+
+| checkpoint | differing logits | mean ulp (differing) | argmax |
+|---|---|---|---|
+| tiny dense | 26.6M/35.8M el. 74% | 141 | 67/70 |
+| **Qwen3.5-0.8B** | 85% | 125 | 90/91 (one 18.625-vs-18.5 near-tie) |
+
+The bf16 disagreement is much larger than on pure-attention families (gemma:
+a few ulp) because stock's f32 delta-rule scan accumulates in torch's
+vectorized f32 orders across 3/4 of the layers — exactly the noise the
+canonical `--dtype` semantics exist to replace with a platform-independent
+definition.
+
+## Scope and caveats
+
+- Batch 1, prefill logits, text path. Vision tower not implemented (ignored
+  exactly as `Qwen3_5ForCausalLM` ignores it). Audio: n/a for this family.
+- The MTP contract follows llama.cpp's draft-mtp (the production consumer);
+  there is no HF ground truth to defer to. The h_{−1} = zero-vector pairing
+  for prompt position 0 matches llama.cpp's `pending_h` initialization.
+- `--hf-f32-compat` replicates cast *placement*, not stock's f32 bit
+  patterns (see the quirk-gap section).
+- The instrumented-lp gate on the 27B/35B was not run (the streamed
+  instrumented reference at 27B scale is hours of torch-f64 time); the 0.8B
+  gate plus the tiny family covers every code path the larger checkpoints
+  execute (the 27B/35B differ only in shapes).

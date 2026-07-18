@@ -1382,7 +1382,7 @@ namespace qwen35
         for (int64_t t = 0; t < T; ++t)
         {
             double *s = &scores[size_t(t * E)];
-            if (compat || lp)
+            if (compat)
             { // the f32-forced router softmax (dtype=torch.float at moe L790)
                 float m32 = -HUGE_VALF;
                 for (int64_t e = 0; e < E; ++e)
@@ -1396,6 +1396,21 @@ namespace qwen35
                 }
                 for (int64_t e = 0; e < E; ++e)
                     s[e] = double(float(s[e]) / sum32);
+            }
+            else if (lp)
+            { // canonical f32 region: exact f64 ops, rnd32 per materialization
+                double mx = -HUGE_VAL;
+                for (int64_t e = 0; e < E; ++e)
+                    mx = std::max(mx, s[e]);
+                double sum = 0;
+                for (int64_t e = 0; e < E; ++e)
+                {
+                    s[e] = prec::round_f32(fmath::exp(prec::round_f32(s[e] - mx)));
+                    sum += s[e];
+                }
+                sum = prec::round_f32(sum);
+                for (int64_t e = 0; e < E; ++e)
+                    s[e] = prec::round_f32(s[e] / sum);
             }
             else
             {
@@ -1430,16 +1445,23 @@ namespace qwen35
                 sel_idx[size_t(t * K + k)] = best;
                 sel_w[size_t(t * K + k)] = s[best];
             }
-            if (compat || lp)
+            if (compat)
             { // renormalization happens on the f32 tensor
                 float ws = 0;
                 for (int64_t k = 0; k < K; ++k)
                     ws += float(sel_w[size_t(t * K + k)]);
                 for (int64_t k = 0; k < K; ++k)
                     sel_w[size_t(t * K + k)] = double(float(sel_w[size_t(t * K + k)]) / ws);
-                if (lp) // `.to(router_logits.dtype)` casts back to storage
-                    for (int64_t k = 0; k < K; ++k)
-                        sel_w[size_t(t * K + k)] = rnd(sel_w[size_t(t * K + k)]);
+            }
+            else if (lp)
+            { // f32 tensor: sum (one rounding), div, then `.to(storage)` cast
+                double ws = 0;
+                for (int64_t k = 0; k < K; ++k)
+                    ws += sel_w[size_t(t * K + k)];
+                ws = prec::round_f32(ws);
+                for (int64_t k = 0; k < K; ++k)
+                    sel_w[size_t(t * K + k)] =
+                        rnd(prec::round_f32(sel_w[size_t(t * K + k)] / ws));
             }
             else
             {

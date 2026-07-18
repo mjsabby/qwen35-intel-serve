@@ -77,6 +77,13 @@ int main()
     w = std::max(w, sweep("expm1", [](double x)
                           { return fmath::expm1(x); }, [](double x)
                           { return std::expm1(x); }, -50.0, 50.0, N, 7));
+    // log1p feeds softplus(x) = log1p(exp(x)) in the GDN decay computation
+    w = std::max(w, sweep("log1p", [](double x)
+                          { return fmath::log1p(x); }, [](double x)
+                          { return std::log1p(x); }, -0.999999, 1e9, N, 12));
+    w = std::max(w, sweep("log1p", [](double x)
+                          { return fmath::log1p(x); }, [](double x)
+                          { return std::log1p(x); }, -1e-9, 1e-9, N, 13));
     w = std::max(w, sweep("sin", [](double x)
                           { return fmath::sin(x); }, [](double x)
                           { return std::sin(x); }, 0.0, 1.6e6, N, 8));

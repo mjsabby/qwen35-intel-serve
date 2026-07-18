@@ -309,6 +309,355 @@ def apply_pure_f64_patches(tc):
     assert resolved is eager_pure, "failed to route eager attention to the pure-f64 version"
 
 
+# ------------------------------------------------- low-precision (bf16/f16) patch
+#
+# The model stays f64 (weights are exact bf16 values, or rounded to the storage
+# dtype by apply_lp_weight_fixups); every forward below inserts
+# round-to-storage-dtype at the points where a stock bf16/f16 run materializes
+# a tensor, with exact f64 arithmetic in between, mirroring the C++ oracle's
+# --dtype mode op for op (the bitwise verification gate for it). f32-forced
+# regions (the GDN scan, the MoE router softmax) round each op to f32.
+
+def make_rounder(rdt):
+    def rnd(x):
+        return x.to(rdt).to(torch.float64)
+    return rnd
+
+
+def rnd32(x):
+    return x.to(torch.float32).to(torch.float64)
+
+
+def f32val(c):
+    """A python float holding f32(c) — scalar constants as torch's f32 opmath
+    sees them."""
+    return float(torch.tensor(c, dtype=torch.float32).item())
+
+
+def lp_l2norm(x, rnd):
+    """l2norm on storage-dtype tensors: x*x, the sum, +eps, rsqrt and x*inv
+    each materialize (torch reductions round once)."""
+    x2 = rnd(x * x)
+    s = rnd(x2.sum(-1, keepdim=True))
+    s = rnd(s + 1e-6)
+    inv = rnd(torch.rsqrt(s))
+    return rnd(x * inv)
+
+
+def make_chunk_rule_lp(rnd):
+    """torch_chunk_gated_delta_rule with the f32 scan region canonicalized:
+    entry casts are rnd32, every tensor materialization inside rounds to f32
+    (exact f64 arithmetic between), the output rounds to storage at
+    `.to(initial_dtype)`. Hook placement matches src/qwen35.hpp
+    gdn_head_chunked with Rnd = round_f32."""
+
+    def chunk_rule(query, key, value, g, beta, chunk_size=64, initial_state=None,
+                   output_final_state=False, use_qk_l2norm_in_kernel=False, **kwargs):
+        assert initial_state is None, "instrumented reference covers prefill only"
+        if use_qk_l2norm_in_kernel:
+            query = lp_l2norm(query, rnd)
+            key = lp_l2norm(key, rnd)
+        query, key, value, beta, g = [
+            rnd32(x.transpose(1, 2).contiguous()) for x in (query, key, value, beta, g)
+        ]
+        batch, heads, S, dk = key.shape
+        dv = value.shape[-1]
+        pad = (chunk_size - S % chunk_size) % chunk_size
+        query = F.pad(query, (0, 0, 0, pad))
+        key = F.pad(key, (0, 0, 0, pad))
+        value = F.pad(value, (0, 0, 0, pad))
+        beta = F.pad(beta, (0, pad))
+        g = F.pad(g, (0, pad))
+        total = S + pad
+        query = rnd32(query * f32val(1 / (dk ** 0.5)))
+
+        v_beta = rnd32(value * beta.unsqueeze(-1))
+        k_beta = rnd32(key * beta.unsqueeze(-1))
+        query, key, value, k_beta, v_beta = [
+            x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1])
+            for x in (query, key, value, k_beta, v_beta)
+        ]
+        g = g.reshape(g.shape[0], g.shape[1], -1, chunk_size)
+        # cumsum: sequential per-element roundings
+        gc = g.clone()
+        for i in range(1, chunk_size):
+            gc[..., i] = rnd32(g[..., i] + gc[..., i - 1])
+        g = gc
+        mask0 = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool), diagonal=0)
+        decay = rnd32(rnd32(g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp()).tril()
+        attn = -(rnd32(rnd32(k_beta @ key.transpose(-1, -2)) * decay)).masked_fill(mask0, 0)
+        for i in range(1, chunk_size):
+            row = attn[..., i, :i].clone()
+            sub = attn[..., :i, :i].clone()
+            attn[..., i, :i] = rnd32(row + rnd32(rnd32(row.unsqueeze(-1) * sub).sum(-2)))
+        attn = rnd32(attn + torch.eye(chunk_size, dtype=attn.dtype))
+        gexp = rnd32(g.exp())
+        value = rnd32(attn @ v_beta)
+        k_cumdecay = rnd32(attn @ rnd32(k_beta * gexp.unsqueeze(-1)))
+        state = torch.zeros(batch, heads, dk, dv, dtype=query.dtype)
+        core = torch.zeros_like(value)
+        for i in range(total // chunk_size):
+            q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
+            attn_i = rnd32(rnd32(q_i @ k_i.transpose(-1, -2)) * decay[:, :, i])
+            v_prime = rnd32(k_cumdecay[:, :, i] @ state)
+            v_new = rnd32(v_i - v_prime)
+            qg = rnd32(q_i * gexp[:, :, i, :, None])
+            attn_inter = rnd32(qg @ state)
+            core[:, :, i] = rnd32(attn_inter + rnd32(attn_i @ v_new))
+            w_dec = rnd32(rnd32(g[:, :, i, -1, None] - g[:, :, i]).exp())
+            kw = rnd32(k_i * w_dec[..., None])
+            state = rnd32(rnd32(state * rnd32(g[:, :, i, -1, None, None].exp()))
+                          + rnd32(kw.transpose(-1, -2) @ v_new))
+        core = core.reshape(core.shape[0], core.shape[1], -1, core.shape[-1])
+        core = core[:, :, :S]
+        # `.to(initial_dtype)` — the scan region exit rounds to storage
+        return rnd(core.transpose(1, 2).contiguous()), None
+
+    return chunk_rule
+
+
+def make_gdn_forward_lp(rnd):
+    def gdn_forward(self, hidden_states, cache_params=None, attention_mask=None, **kwargs):
+        assert cache_params is None, "instrumented reference covers prefill only"
+        batch_size, seq_len, _ = hidden_states.shape
+        mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
+        z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
+        b = self.in_proj_b(hidden_states)
+        a = self.in_proj_a(hidden_states)
+        # conv output and silu each materialize
+        mixed_qkv = rnd(self.conv1d(mixed_qkv)[:, :, : mixed_qkv.shape[-1]])
+        mixed_qkv = rnd(F.silu(mixed_qkv))
+        mixed_qkv = mixed_qkv.transpose(1, 2)
+        query, key, value = torch.split(
+            mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
+        query = query.reshape(batch_size, seq_len, -1, self.head_k_dim)
+        key = key.reshape(batch_size, seq_len, -1, self.head_k_dim)
+        value = value.reshape(batch_size, seq_len, -1, self.head_v_dim)
+        beta = rnd(b.sigmoid())
+        # A_log.float().exp(): f32 tensor; a.float()+dt_bias promotes to f32;
+        # softplus f32; the product is f32
+        e32 = rnd32(self.A_log.exp())
+        arg = rnd32(a + self.dt_bias)
+        g = rnd32(-e32 * rnd32(F.softplus(arg)))
+        if self.num_v_heads // self.num_k_heads > 1:
+            query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
+            key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
+        core_attn_out, _ = self.chunk_gated_delta_rule(
+            query, key, value, g=g, beta=beta, initial_state=None,
+            output_final_state=False, use_qk_l2norm_in_kernel=True)
+        core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
+        z = z.reshape(-1, self.head_v_dim)
+        core_attn_out = self.norm(core_attn_out, z)
+        core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
+        return self.out_proj(core_attn_out)
+
+    return gdn_forward
+
+
+def apply_lp_patches(tc, rdt, attn_flash):
+    rnd = make_rounder(rdt)
+
+    # every nn.Linear output materializes at the storage dtype (exact accumulation)
+    def linear_forward(self, x):
+        return rnd(F.linear(x, self.weight, self.bias))
+
+    torch.nn.Linear.forward = linear_forward
+
+    # RMSNorm ((1+w)): f32 internals canonicalized to f64, one rounding at
+    # `.type_as(x)`; 1/sqrt matches the oracle bit for bit
+    def rms_lp(self, x):
+        ms = x.pow(2).mean(-1, keepdim=True) + self.eps
+        out = x * (1.0 / torch.sqrt(ms))
+        return rnd(out * (1.0 + self.weight))
+
+    # gated RMSNorm: xh materializes at `.to(input_dtype)`, w*xh one op, the
+    # silu gate is an f32 tensor, the product promotes to f32, final `.to()`
+    def rmsg_lp(self, hidden_states, gate=None):
+        var = hidden_states.pow(2).mean(-1, keepdim=True)
+        xh = rnd(hidden_states * (1.0 / torch.sqrt(var + self.variance_epsilon)))
+        a = rnd(self.weight * xh)
+        zs = rnd32(F.silu(rnd32(gate)))
+        return rnd(rnd32(a * zs))
+
+    # rope: f32 inv_freq buffer chain, freqs = rnd32(pos*inv), storage cos/sin
+    def lp_inv_freq(tc):
+        rp = tc.rope_parameters
+        theta = float(rp["rope_theta"])
+        partial = float(rp.get("partial_rotary_factor", 1.0))
+        head_dim = getattr(tc, "head_dim", None) or tc.hidden_size // tc.num_attention_heads
+        dim = int(head_dim * partial)
+        e = torch.arange(0, dim, 2, dtype=torch.int64).to(torch.float32) / float(dim)
+        pw = torch.pow(torch.tensor(f32val(theta), dtype=torch.float64),
+                       e.to(torch.float64)).to(torch.float32)
+        return torch.tensor(1.0, dtype=torch.float32) / pw
+
+    lp_inv = lp_inv_freq(tc)
+
+    def rope_lp(self, x, position_ids):
+        if position_ids.ndim == 2:
+            position_ids = position_ids[None, ...].expand(3, position_ids.shape[0], -1)
+        inv = lp_inv.to(torch.float64)
+        inv_expanded = inv[None, None, :, None].expand(3, position_ids.shape[1], -1, 1)
+        pos = position_ids[:, :, None, :].to(torch.float64)
+        freqs = rnd32((inv_expanded @ pos).transpose(2, 3))
+        freqs = self.apply_interleaved_mrope(freqs, self.mrope_section)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        return rnd(emb.cos()), rnd(emb.sin())
+
+    # rope application: (x*cos), (rot(x)*sin) and the sum are three tensor ops
+    def apply_rope_lp(q, k, cos, sin, unsqueeze_dim=1):
+        cos = cos.unsqueeze(unsqueeze_dim)
+        sin = sin.unsqueeze(unsqueeze_dim)
+        rotary_dim = cos.shape[-1]
+
+        def rot(x):
+            x_rot, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
+            e = rnd(rnd(x_rot * cos) + rnd(MQ.rotate_half(x_rot) * sin))
+            return torch.cat([e, x_pass], dim=-1)
+
+        return rot(q), rot(k)
+
+    # eager attention: matmul out and *scaling materialize (unless flash),
+    # softmax f64 with P rounded at `.to(query.dtype)`, one rounding for P@V
+    def eager_lp(module, query, key, value, attention_mask, scaling, dropout=0.0, **kwargs):
+        key_states = MQ.repeat_kv(key, module.num_key_value_groups)
+        value_states = MQ.repeat_kv(value, module.num_key_value_groups)
+        aw = torch.matmul(query, key_states.transpose(2, 3))
+        if not attn_flash:
+            aw = rnd(aw)
+        aw = aw * f32val(scaling)
+        if not attn_flash:
+            aw = rnd(aw)
+        if attention_mask is not None:
+            aw = aw + attention_mask
+        aw = torch.nn.functional.softmax(aw, dim=-1)
+        if not attn_flash:
+            aw = rnd(aw)
+        out = rnd(torch.matmul(aw, value_states))
+        return out.transpose(1, 2).contiguous(), aw
+
+    # attention forward: the output gate ops (sigmoid, multiply) materialize
+    def attn_forward_lp(self, hidden_states, position_embeddings, attention_mask,
+                        past_key_values=None, **kwargs):
+        assert past_key_values is None
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+        query_states, gate = torch.chunk(
+            self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1)
+        gate = gate.reshape(*input_shape, -1)
+        query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
+        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        cos, sin = position_embeddings
+        query_states, key_states = apply_rope_lp(query_states, key_states, cos, sin)
+        attn_output, attn_weights = eager_lp(self, query_states, key_states, value_states,
+                                             attention_mask, scaling=self.scaling)
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        attn_output = rnd(attn_output * rnd(torch.sigmoid(gate)))
+        return self.o_proj(attn_output), attn_weights
+
+    # decoder layer: the two residual adds materialize
+    def layer_forward_lp(self, hidden_states, position_embeddings, attention_mask=None,
+                         position_ids=None, past_key_values=None, **kwargs):
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        if self.block_type == "linear_attention":
+            hidden_states = self.linear_attn(hidden_states=hidden_states,
+                                             cache_params=past_key_values,
+                                             attention_mask=attention_mask, **kwargs)
+        else:
+            hidden_states, _ = self.self_attn(hidden_states=hidden_states,
+                                              attention_mask=attention_mask,
+                                              position_ids=position_ids,
+                                              past_key_values=past_key_values,
+                                              position_embeddings=position_embeddings,
+                                              **kwargs)
+        hidden_states = rnd(residual + hidden_states)
+        residual = hidden_states
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = rnd(residual + hidden_states)
+        return hidden_states
+
+    # SwiGLU MLP: silu and the gate*up product materialize
+    def mlp_lp(self, x):
+        g = self.gate_proj(x)
+        u = self.up_proj(x)
+        return self.down_proj(rnd(rnd(F.silu(g)) * u))
+
+    # MoE router: logits materialize; the f32 softmax region rounds each op;
+    # top-k ties break to the lower expert index (stable sort); weights cast
+    # back to storage at `.to(router_logits.dtype)`
+    def router_lp(self, hidden_states):
+        hidden_states = hidden_states.reshape(-1, self.hidden_dim)
+        router_logits = rnd(F.linear(hidden_states, self.weight))
+        m = router_logits.max(dim=-1, keepdim=True).values
+        p = rnd32(torch.exp(rnd32(router_logits - m)))
+        ssum = rnd32(p.sum(dim=-1, keepdim=True))
+        probs = rnd32(p / ssum)
+        sv, si = torch.sort(probs, dim=-1, descending=True, stable=True)
+        top_v, top_i = sv[..., : self.top_k], si[..., : self.top_k]
+        ws = rnd32(top_v.sum(dim=-1, keepdim=True))
+        top_v = rnd(rnd32(top_v / ws))
+        return router_logits, top_v, top_i
+
+    # experts: gate_up/down are F.linear on packed slices (one rounding each);
+    # act and products materialize; index_add_ accumulates one rounding per
+    # expert in ascending order
+    def experts_lp(self, hidden_states, top_k_index, top_k_weights):
+        final = torch.zeros_like(hidden_states)
+        expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts).permute(2, 1, 0)
+        expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+        for expert_idx in expert_hit:
+            expert_idx = expert_idx[0]
+            if expert_idx == self.num_experts:
+                continue
+            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
+            current = hidden_states[token_idx]
+            gate, up = rnd(F.linear(current, self.gate_up_proj[expert_idx])).chunk(2, dim=-1)
+            h = rnd(rnd(F.silu(gate)) * up)
+            h = rnd(F.linear(h, self.down_proj[expert_idx]))
+            h = rnd(h * top_k_weights[token_idx, top_k_pos, None])
+            final = rnd(final.index_add_(0, token_idx, h))
+        return final
+
+    def moe_block_lp(self, hidden_states):
+        batch_size, sequence_length, hidden_dim = hidden_states.shape
+        x = hidden_states.view(-1, hidden_dim)
+        shared = self.shared_expert(x)
+        _, routing_weights, selected = self.gate(x)
+        expert_out = self.experts(x, selected, routing_weights)
+        shared = rnd(rnd(torch.sigmoid(self.shared_expert_gate(x))) * shared)
+        out = rnd(expert_out + shared)
+        return out.reshape(batch_size, sequence_length, hidden_dim)
+
+    for M in (MQ, MQM):
+        pfx = "Qwen3_5Moe" if M is MQM else "Qwen3_5"
+        getattr(M, pfx + "RMSNorm").forward = rms_lp
+        getattr(M, pfx + "RMSNormGated").forward = rmsg_lp
+        getattr(M, pfx + "TextRotaryEmbedding").forward = rope_lp
+        getattr(M, pfx + "GatedDeltaNet").forward = make_gdn_forward_lp(rnd)
+        getattr(M, pfx + "Attention").forward = attn_forward_lp
+        getattr(M, pfx + "DecoderLayer").forward = layer_forward_lp
+        getattr(M, pfx + "MLP").forward = mlp_lp
+        M.torch_chunk_gated_delta_rule = make_chunk_rule_lp(rnd)
+        M.eager_attention_forward = eager_lp
+        M.apply_rotary_pos_emb = apply_rope_lp
+    MQM.Qwen3_5MoeTopKRouter.forward = router_lp
+    MQM.Qwen3_5MoeExperts.forward = experts_lp
+    MQM.Qwen3_5MoeSparseMoeBlock.forward = moe_block_lp
+
+
+def apply_lp_weight_fixups(model, rdt):
+    """The from_pretrained storage cast: round every parameter to the storage
+    dtype (identity for bf16-stored tensors in bf16 mode; real rounding for the
+    f32-stored A_log/linear_attn.norm tensors and for f16 mode)."""
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.is_floating_point() and not p.is_meta:
+                p.copy_(p.to(rdt).to(torch.float64))
+
+
 # ---------------------------------------------------------------- streamed loading
 
 class StreamedWeights:
@@ -483,7 +832,10 @@ def main():
     p.add_argument("--load", choices=["full", "streamed"], default="full")
     p.add_argument("--pure", action="store_true", help="lift HF's f32 casts to f64")
     p.add_argument("--dtype", choices=["f64", "bf16", "f16"], default="f64",
-                   help="storage dtype; f64 = reference, bf16/f16 = stock torch execution")
+                   help="storage dtype; with --pure = rounding-instrumented f64 reference, "
+                        "without = stock torch execution in that dtype")
+    p.add_argument("--attn", choices=["eager", "flash"], default="eager",
+                   help="dtype!=f64 + --pure: materialize S/P (eager) or not (flash)")
     p.add_argument("--dump-hidden", action="store_true")
     p.add_argument("--threads", type=int, default=0)
     p.add_argument("--mtp", action="store_true", help="run the mtp.* draft head after prefill")
@@ -507,11 +859,11 @@ def main():
     lp = a.dtype != "f64"
     rdt = {"bf16": torch.bfloat16, "f16": torch.float16}.get(a.dtype)
     if a.pure and lp:
-        raise SystemExit("--pure --dtype (instrumented lp reference) not implemented yet")
-    if a.pure:
+        apply_lp_patches(tc, rdt, a.attn == "flash")
+    elif a.pure:
         apply_pure_f64_patches(tc)
 
-    if lp:
+    if lp and not a.pure:
         assert a.load == "full", "stock low-precision runs load the checkpoint directly"
         model = model_class(cfg).from_pretrained(
             snap, dtype=rdt, attn_implementation="eager",
@@ -525,9 +877,12 @@ def main():
     else:
         model = build_streamed(snap, cfg)
 
+    if lp and a.pure:
+        apply_lp_weight_fixups(model, rdt)
+
     lm = model.model.language_model
     assert lm.layers[full_attn_index(tc)].self_attn.config._attn_implementation == "eager"
-    want = rdt if lp else torch.float64
+    want = rdt if (lp and not a.pure) else torch.float64
     for _, prm in lm.named_parameters():
         assert prm.dtype == want or prm.is_meta, prm.dtype
 
