@@ -817,10 +817,16 @@ namespace qwen35
     // (the hard `.to(torch.float32)` at L264-266) for --hf-f32-compat; the Rnd
     // hook rounds each tensor-materialization for --dtype modes (identity in
     // pure mode).
-    template <typename Real, typename Rnd>
+    struct FmathExp
+    {
+        double operator()(double v) const { return fmath::exp(v); }
+    };
+
+    template <typename Real, typename Rnd, typename ExpFn = FmathExp>
     inline void gdn_head_chunked(const Real *q, const Real *k, const Real *v,
                                  const Real *g, const Real *beta, int64_t T,
-                                 int64_t dk, int64_t dv, Real *out, Rnd rnd)
+                                 int64_t dk, int64_t dv, Real *out, Rnd rnd,
+                                 ExpFn expfn = {})
     {
         constexpr int64_t C = 64; // HF chunk_size
         // dk-dot reductions use the oracle's fixed 8-lane fma order on the f64
@@ -852,13 +858,13 @@ namespace qwen35
             for (int64_t i = 0; i < n; ++i)
             {
                 gc[size_t(i)] = rnd(g[c0 + i] + (i ? gc[size_t(i - 1)] : Real(0)));
-                gexp[size_t(i)] = rnd(Real(fmath::exp(double(gc[size_t(i)]))));
+                gexp[size_t(i)] = rnd(Real(expfn(double(gc[size_t(i)]))));
             }
             // decay_mask[i][j] = exp(gc_i - gc_j), j <= i (L291)
             for (int64_t i = 0; i < n; ++i)
                 for (int64_t j = 0; j < n; ++j)
                     dec[size_t(i * C + j)] =
-                        j <= i ? rnd(Real(fmath::exp(double(rnd(gc[size_t(i)] - gc[size_t(j)])))))
+                        j <= i ? rnd(Real(expfn(double(rnd(gc[size_t(i)] - gc[size_t(j)])))))
                                : Real(0);
             // k_beta / v_beta (L280-281); k_beta * exp(gc) (L299); q * exp(gc) (L314)
             for (int64_t i = 0; i < n; ++i)
@@ -981,10 +987,10 @@ namespace qwen35
             }
             // state update (L316-319): S = S*exp(g_last) + (k * exp(g_last - gc))^T @ v_new
             const Real gl = gc[size_t(n - 1)];
-            const Real glexp = rnd(Real(fmath::exp(double(gl))));
+            const Real glexp = rnd(Real(expfn(double(gl))));
             for (int64_t j = 0; j < n; ++j)
             {
-                const Real wj = rnd(Real(fmath::exp(double(rnd(gl - gc[size_t(j)])))));
+                const Real wj = rnd(Real(expfn(double(rnd(gl - gc[size_t(j)])))));
                 for (int64_t d = 0; d < dk; ++d)
                     kw[size_t(j * dk + d)] = rnd(k[(c0 + j) * dk + d] * wj);
             }

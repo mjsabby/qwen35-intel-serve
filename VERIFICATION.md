@@ -228,7 +228,7 @@ Measured against the oracle's `--dtype bf16 --attn flash` contract
 | exec-bf16 vs contract | 106 | **91/91** |
 | stock torch bf16 vs contract (0.8B) | 125 | 90/91 |
 
-Speed: 27B prefill **1.41 s = 64.5 tok/s** — 4.3× the f64 referee and
+Speed: 27B prefill **1.37 s = 66.4 tok/s** — 4.3× the f64 referee and
 **~90 % of llama.cpp's hand-tuned bf16 path** (70.5 tok/s). The chase was
 profile-driven and entirely orchestration-side: the first cut (1.67 s)
 showed 91 % OpenMP region churn on small models and 25 % on the 27B; fusing
@@ -238,7 +238,18 @@ allocations, and merging the same-input GEMM groups (q|k|v, gate|up,
 in_qkv|z|b|a) into single parallel regions over a concatenated row-block
 space (`gemm_b_multi`) took spin from 25 % to ~12 % — every step verified
 value-preserving by `cmp`. A bf16 tile-shape sweep (6×4/8×3/4×6/4×7/3×8)
-confirmed 5×5 (tied with 4×6). The GEMM kernel itself runs at ≈4.7 TFLOP/s —
+confirmed 5×5 (tied with 4×6). A function-level comparison against
+llama.cpp's own profile (`notes/profile_comparison.md`) then reclaimed the
+two categories where this engine was structurally heavier: the f32
+transcendentals moved from the exactly-rounded f64 fmath cores to a
+Cephes-style degree-6 poly (16-wide `vscalefps` form + same-sequence scalar
+tail; referee paths unchanged — the scan's exp is a defaulted template
+functor), vectorizing silu/sigmoid/softmax and the delta-rule decay exps.
+1.41→1.37 s; the contract gap ticked DOWN on the 27B (106.3→105.4 mean ulp,
+argmax 91/91 — the poly's ≤2 f32 ulp vanish under bf16 rounding; the 0.8B
+reads 140 ulp / 86 of 91 argmax on its tighter logit margins, still inside
+the correct-bf16 class). Software w-prefetch was measured ~50 % SLOWER
+(saturated load ports) and reverted. The GEMM kernel itself runs at ≈4.7 TFLOP/s —
 above llama.cpp's overall effective rate; the residual ~12 % barrier spin is
 the remaining gap, and collapsing each layer to one parallel region is the
 identified (not yet taken) next step. Small models are the wrong proxy for

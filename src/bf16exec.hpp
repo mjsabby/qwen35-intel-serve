@@ -49,11 +49,98 @@ namespace qwen35bf16
         return reinterpret_cast<const uint16_t *>(t.data) + elem_off;
     }
 
-    // f32 transcendentals via the correctly-rounded f64 cores (libm-free)
-    inline float expf32(float x) { return float(fmath::exp(double(x))); }
-    inline float siluf(float x) { return float(qwen35::silu(double(x))); }
-    inline float sigmoidf(float x) { return float(qwen35::sigmoid(double(x))); }
-    inline float softplusf(float x) { return float(qwen35::softplus(double(x))); }
+    // f32 exp for the CANDIDATE engine: Cephes-style degree-6 polynomial with
+    // scalef-based 2^n reconstruction (~2 f32 ulp) — the referee paths keep
+    // their exactly-rounded f64 cores; this engine trades those last ulps for
+    // ~4x on every silu/sigmoid/softmax/decay call (they were 1.7% of the
+    // forward through fmath::exp). Scalar and 16-wide forms execute the same
+    // op sequence per lane (fmaf), so results are lane-position independent.
+    inline float exp_poly1(float x)
+    {
+        x = std::min(88.72f, std::max(-87.33f, x));
+        const float n = std::nearbyintf(x * 1.44269504089f);
+        float r = std::fmaf(n, -0.693359375f, x);
+        r = std::fmaf(n, 2.12194440e-4f, r);
+        float p = 1.9875691500e-4f;
+        p = std::fmaf(p, r, 1.3981999507e-3f);
+        p = std::fmaf(p, r, 8.3334519073e-3f);
+        p = std::fmaf(p, r, 4.1665795894e-2f);
+        p = std::fmaf(p, r, 1.6666665459e-1f);
+        p = std::fmaf(p, r, 5.0000001201e-1f);
+        p = std::fmaf(p * r, r, r) + 1.0f;
+        return std::ldexpf(p, int(n));
+    }
+#if defined(__AVX512F__)
+    inline __m512 exp_poly16(__m512 x)
+    {
+        x = _mm512_min_ps(_mm512_set1_ps(88.72f),
+                          _mm512_max_ps(_mm512_set1_ps(-87.33f), x));
+        const __m512 n = _mm512_roundscale_ps(
+            _mm512_mul_ps(x, _mm512_set1_ps(1.44269504089f)),
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m512 r = _mm512_fmadd_ps(n, _mm512_set1_ps(-0.693359375f), x);
+        r = _mm512_fmadd_ps(n, _mm512_set1_ps(2.12194440e-4f), r);
+        __m512 p = _mm512_set1_ps(1.9875691500e-4f);
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.3981999507e-3f));
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.3334519073e-3f));
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1665795894e-2f));
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666665459e-1f));
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(5.0000001201e-1f));
+        p = _mm512_add_ps(_mm512_fmadd_ps(_mm512_mul_ps(p, r), r, r),
+                          _mm512_set1_ps(1.0f));
+        return _mm512_scalef_ps(p, n);
+    }
+#endif
+
+    inline float expf32(float x) { return exp_poly1(x); }
+    inline float siluf(float x) { return x / (1.0f + exp_poly1(-x)); }
+    inline float sigmoidf(float x) { return 1.0f / (1.0f + exp_poly1(-x)); }
+    inline float softplusf(float x)
+    { // torch threshold semantics; log1p core stays exact (rare, tiny counts)
+        return x > 20.0f ? x : float(fmath::log1p(double(exp_poly1(x))));
+    }
+
+    // in-place batched forms (16-wide + same-sequence scalar tail)
+    inline void vexp(float *x, int64_t n)
+    {
+        int64_t i = 0;
+#if defined(__AVX512F__)
+        for (; i + 16 <= n; i += 16)
+            _mm512_storeu_ps(x + i, exp_poly16(_mm512_loadu_ps(x + i)));
+#endif
+        for (; i < n; ++i)
+            x[i] = exp_poly1(x[i]);
+    }
+    inline void vsilu(const float *x, float *y, int64_t n)
+    {
+        int64_t i = 0;
+#if defined(__AVX512F__)
+        const __m512 one = _mm512_set1_ps(1.0f);
+        for (; i + 16 <= n; i += 16)
+        {
+            const __m512 v = _mm512_loadu_ps(x + i);
+            const __m512 e = exp_poly16(_mm512_sub_ps(_mm512_setzero_ps(), v));
+            _mm512_storeu_ps(y + i, _mm512_div_ps(v, _mm512_add_ps(one, e)));
+        }
+#endif
+        for (; i < n; ++i)
+            y[i] = x[i] / (1.0f + exp_poly1(-x[i]));
+    }
+    inline void vsigmoid(const float *x, float *y, int64_t n)
+    {
+        int64_t i = 0;
+#if defined(__AVX512F__)
+        const __m512 one = _mm512_set1_ps(1.0f);
+        for (; i + 16 <= n; i += 16)
+        {
+            const __m512 e =
+                exp_poly16(_mm512_sub_ps(_mm512_setzero_ps(), _mm512_loadu_ps(x + i)));
+            _mm512_storeu_ps(y + i, _mm512_div_ps(one, _mm512_add_ps(one, e)));
+        }
+#endif
+        for (; i < n; ++i)
+            y[i] = 1.0f / (1.0f + exp_poly1(-x[i]));
+    }
 
     // ---------------------------------------------------------------- bf16 gemm
 
@@ -442,9 +529,16 @@ namespace qwen35bf16
                     }
                     auto id = [](float x)
                     { return x; };
-                    qwen35::gdn_head_chunked<float>(qh.data(), kh.data(), vh.data(),
-                                                    gh.data(), bh.data(), T, dk, dv,
-                                                    oh.data(), id);
+                    struct PolyExp
+                    {
+                        double operator()(double v) const
+                        {
+                            return double(exp_poly1(float(v)));
+                        }
+                    };
+                    qwen35::gdn_head_chunked<float, decltype(id), PolyExp>(
+                        qh.data(), kh.data(), vh.data(), gh.data(), bh.data(), T, dk, dv,
+                        oh.data(), id);
                     for (int64_t t = 0; t < T; ++t)
                         std::memcpy(&core[size_t((t * nvh + hv) * dv)], &oh[size_t(t * dv)],
                                     size_t(dv) * 4);
@@ -457,13 +551,15 @@ namespace qwen35bf16
                 {
                     float *x = &core[size_t(r * dv)];
                     const float *zz = &z[size_t(r * dv)];
+                    float zs[512];
+                    vsilu(zz, zs, dv);
                     float ss = 0;
                     for (int64_t i = 0; i < dv; ++i)
                         ss += x[i] * x[i];
                     const float r5 = 1.0f / std::sqrt(ss / float(dv) + float(c.rms_norm_eps));
                     for (int64_t i = 0; i < dv; ++i)
                         xb[size_t(r * dv + i)] =
-                            f32_to_bf16((gnw[size_t(i)] * (x[i] * r5)) * siluf(zz[i]));
+                            f32_to_bf16((gnw[size_t(i)] * (x[i] * r5)) * zs[i]);
                 }
                 gemm_b(*lw.gdn_out, 0, xb.data(), mix.data(), T, Vd, H);
             }
@@ -516,12 +612,12 @@ namespace qwen35bf16
                             sc[size_t(tk)] = a;
                             mx = std::max(mx, a);
                         }
+                        for (int64_t tk = 0; tk <= tq; ++tk)
+                            sc[size_t(tk)] -= mx;
+                        vexp(sc.data(), tq + 1);
                         float sum = 0;
                         for (int64_t tk = 0; tk <= tq; ++tk)
-                        {
-                            sc[size_t(tk)] = expf32(sc[size_t(tk)] - mx);
                             sum += sc[size_t(tk)];
-                        }
                         float *o = &O[size_t((tq * nq + hh2) * D)];
                         for (int64_t d = 0; d < D; ++d)
                             o[d] = 0;
@@ -534,8 +630,10 @@ namespace qwen35bf16
                         }
                         const float *gt = &Gt[size_t((tq * nq + hh2) * D)];
                         uint16_t *ob = &xb[size_t((tq * nq + hh2) * D)];
+                        float sg[512];
+                        vsigmoid(gt, sg, D);
                         for (int64_t d = 0; d < D; ++d)
-                            ob[d] = f32_to_bf16(rndb(o[d]) * rndb(sigmoidf(gt[d])));
+                            ob[d] = f32_to_bf16(rndb(o[d]) * rndb(sg[d]));
                     }
                 gemm_b(*lw.o_proj, 0, xb.data(), mix.data(), T, nq * D, H);
             }
@@ -549,10 +647,12 @@ namespace qwen35bf16
             const GemmJob gj[2] = {{lw.gate, 0, G.data(), I}, {lw.up, 0, U.data(), I}};
             gemm_b_multi(gj, 2, xb.data(), T, H);
 #pragma omp parallel for schedule(static)
-            for (int64_t j = 0; j < T * I; ++j)
+            for (int64_t j0 = 0; j0 < T * I; j0 += 8192)
             { // gemm outputs are already bf16-valued; act + product materialize
-                const uint16_t b = f32_to_bf16(rndb(siluf(G[size_t(j)])) * U[size_t(j)]);
-                xb[size_t(j)] = b;
+                const int64_t j1 = std::min<int64_t>(T * I, j0 + 8192);
+                vsilu(&G[size_t(j0)], &G[size_t(j0)], j1 - j0);
+                for (int64_t j = j0; j < j1; ++j)
+                    xb[size_t(j)] = f32_to_bf16(rndb(G[size_t(j)]) * U[size_t(j)]);
             }
             gemm_b(*lw.down, 0, xb.data(), m.data(), T, I, H);
             for (int64_t j = 0; j < T * H; ++j)
