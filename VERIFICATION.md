@@ -206,7 +206,35 @@ threads ≈ 32 threads (6.08 vs 6.19 s).
 The instruction-level profile of the oracle's remaining headroom (bound by
 L1 demand fills from L2; 54 % of FMA-port peak inside the gemm; ranked
 bitwise-safe next steps: i-panel blocking with parked accumulators, gate+up
-fusion, software prefetch) is in `notes/profile_analysis.md`.
+fusion, software prefetch) is in `notes/profile_analysis.md`. Of these,
+i-panel blocking landed (bitwise-invariant, measured ~6 % — muted by
+page-cache contention once three large models shared the 89 GB of RAM).
+
+## `--exec bf16`: the in-repo candidate engine
+
+`--exec bf16` is a fast bf16 execution engine (weights read as raw bf16 bits
+from the mmap, `vdpbf16ps` GEMMs with f32 accumulation, f32
+norms/softmax/scan, activations rounded on the bf16 grid at the contract's
+materialization points, flash-attention semantics) — the CPU precursor of a
+GPU port and the first CANDIDATE refereed by this repo's own oracle. It is
+deterministic on a given machine (fixed orders, thread-count independent;
+repeat runs bitwise-identical) but makes no cross-ISA claim.
+
+Measured against the oracle's `--dtype bf16 --attn flash` contract
+(`py/diff_lp.py`), plus stock torch bf16 for reference class:
+
+| pair (Qwen3.6-27B, T=91) | mean ulp (differing) | argmax |
+|---|---|---|
+| exec-bf16 vs contract | 106 | **91/91** |
+| stock torch bf16 vs contract (0.8B) | 125 | 90/91 |
+
+Speed: 27B prefill 1.67 s = 54.5 tok/s (≈2.9 TFLOP/s ≈ 33 % of bf16 peak) —
+3.6× the f64 referee and 77 % of llama.cpp's hand-tuned bf16 path (70.5
+tok/s) at first cut. The first profile of this path found 91 % of cycles in
+OpenMP region churn (the bf16 tiles are that fast); fusing the
+materialization rounding into the GEMM writes, emitting packed bf16 from the
+norm pass, and running tiny GEMMs serial brought the 27B to the numbers
+above. Dense text path only for now (MoE/MTP execution: future work).
 
 ## Scope and caveats
 

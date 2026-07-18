@@ -79,6 +79,14 @@ make          # g++ -std=c++20 -O3 -march=native -ffp-contract=off -fopenmp
 # form (algebraically identical; agrees at the f64 accumulation-order floor)
 ./qwen35-oracle --model Qwen/Qwen3.5-0.8B --ids out/ids.txt \
     --out out/run5 --gdn recurrent
+
+# FAST bf16 engine (vdpbf16ps, f32 accumulate) — NOT the referee: a CANDIDATE
+# implementation with the numerics class of a bf16 GPU port, judged against
+# the oracle's own --dtype bf16 --attn flash contract via py/diff_lp.py.
+# 27B prefill: 1.67 s (54.5 tok/s), mean 106 ulp vs the contract, argmax 91/91,
+# bitwise-repeatable on a given machine. Dense checkpoints only (no MoE/MTP yet).
+./qwen35-oracle --model Qwen/Qwen3.6-27B --ids out/ids.txt \
+    --out out/run6 --exec bf16
 ```
 
 `--model` accepts a snapshot directory or a repo id resolved through the local

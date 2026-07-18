@@ -17,6 +17,7 @@
 #endif
 
 #include "qwen35.hpp"
+#include "bf16exec.hpp"
 #include "hf.hpp"
 #include "mtp.hpp"
 
@@ -85,6 +86,7 @@ int main(int argc, char **argv)
 {
     std::string model, ids_spec, out_dir, revision = "main";
     std::string dtype_s = "f64", attn_s = "eager", gdn_s = "chunked", kernels_s = "auto";
+    std::string exec_s = "f64";
     bool dump_hidden = false, hf_f32_compat = false, run_mtp = false;
     int threads = 0, topk = 5;
     int64_t n_draft = 8;
@@ -128,6 +130,8 @@ int main(int argc, char **argv)
             gdn_s = next();
         else if (a == "--kernels")
             kernels_s = next();
+        else if (a == "--exec")
+            exec_s = next();
         else
         {
             fprintf(stderr, "unknown arg: %s\n", a.c_str());
@@ -196,7 +200,24 @@ int main(int argc, char **argv)
         if (run_mtp)
             fopt.mtp_hidden_prenorm = &mtp_hidden;
 
-        std::vector<double> logits = qwen35::forward(cfg, w, ids, fopt);
+        std::vector<double> logits;
+        if (exec_s == "bf16")
+        {
+            // fast bf16 engine (vdpbf16ps) — a CANDIDATE implementation,
+            // refereed against the oracle's --dtype bf16 --attn flash contract
+            if (hf_f32_compat || fopt.dtype != prec::Dtype::F64 || run_mtp ||
+                fopt.gdn_recurrent)
+                throw std::runtime_error(
+                    "--exec bf16 is a standalone engine; not combinable with "
+                    "--dtype/--hf-f32-compat/--mtp/--gdn recurrent");
+            logits = qwen35bf16::forward(cfg, w, ids, dump_hidden ? &hooks : nullptr);
+        }
+        else if (exec_s == "f64")
+        {
+            logits = qwen35::forward(cfg, w, ids, fopt);
+        }
+        else
+            throw std::runtime_error("unknown --exec: " + exec_s + " (want f64|bf16)");
         auto t2 = std::chrono::steady_clock::now();
 
         if (run_mtp)
@@ -232,7 +253,8 @@ int main(int argc, char **argv)
         meta << "{\n \"kind\": \"cpp_oracle\",\n \"model\": \"" << snap << "\",\n \"ids\": [";
         for (size_t i = 0; i < ids.size(); ++i)
             meta << (i ? "," : "") << ids[i];
-        const char *mode = hf_f32_compat ? "hf_f32_compat"
+        const char *mode = exec_s == "bf16" ? "exec_bf16"
+                           : hf_f32_compat ? "hf_f32_compat"
                            : fopt.dtype != prec::Dtype::F64
                                ? (fopt.attn_flash ? "lp_flash" : "lp_eager")
                                : "pure_f64";
