@@ -78,11 +78,28 @@ order (`_mm512_fmadd_pd`) and its scalar execution (`std::fma`, forced with
 dumps — SIMD lanes are parallel IEEE scalar ops, so the documented order, not
 the ISA, defines the bits. An earlier build of the retired 4-accumulator
 order showed the same property between `-march=native` (AVX-512) and
-`-march=x86-64` (SSE2) compilations. Timings for the switch to the 8-lane
-kernels on a Ryzen 9 9950X (32 threads, T≈90 forward): Qwen3.5-0.8B
-1.68 s → 0.47 s, Qwen3.6-27B 34.2 s → 20.3 s, Qwen3.6-35B-A3B
-98.2 s → 85.5 s (the MoE run is dominated by streaming 70 GB of expert
-weights, not by the dots).
+`-march=x86-64` (SSE2) compilations.
+
+Performance (Ryzen 9 9950X, 32 threads, T≈90 forward, warm page cache),
+cumulative over the perf work — every step verified byte-identical to the
+previous dumps before landing:
+
+| step | 0.8B | 27B | 35B-A3B |
+|---|---|---|---|
+| scalar 4-accumulator baseline | 1.68 s | 34.2 s | 98.2 s |
+| 8-lane fma dot (AVX-512) | 0.47 s | 20.3 s | 85.5 s |
+| + AVX-512 bf16→f64 conversion | 0.46 s | 20.7 s | 3.7 s |
+| + 4×2 register-tiled gemm | 0.33 s | 8.7 s | (25 s)* |
+| + MoE parallel-across-experts | 0.36 s | 8.9 s | 2.2 s |
+
+The profile trail (perf, cycles): the 27B was 82% in the gemm dot (2 loads
+per fma = load-port-bound; fixed by the 4×2 tile sharing w/x vector loads —
+0.75 loads/fma and 4× less activation traffic). The 35B was conversion-bound
+(each hit expert converts ~3.15 M weights to serve ~3 tokens; fixed by the
+exact vectorized `st::to_f64`), then (*) bimodally throttled by ~29 k tiny
+OpenMP regions per forward hitting the GOMP futex-sleep path — fixed by
+parallelizing across hit experts with fully serial inner gemms and a serial
+ascending-expert accumulation, preserving `index_add_` order bit for bit.
 
 ## MTP draft head (oracle vs the hand-built HF-f64 reference)
 

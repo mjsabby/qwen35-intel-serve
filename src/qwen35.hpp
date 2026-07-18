@@ -391,25 +391,72 @@ namespace qwen35
     // (identity for bf16-stored tensors in bf16 mode; the from_pretrained load
     // cast otherwise) and each output element is rounded once after the
     // f64 accumulation — nn.Linear semantics with an ideal accumulator.
+    // one 4-row block of the gemm: convert rows [o0, o0+nr), then the
+    // 4x2 register tile over token pairs with dot8 fallbacks on every edge —
+    // all paths produce the same bits (each output element keeps dot8's chain)
+    inline void gemm_rows(const st::Tensor &W, int64_t base, const double *X, double *Y,
+                          int64_t T, int64_t in, int64_t out, int64_t o0, int64_t nr,
+                          double *wbuf, prec::Dtype dt)
+    {
+        const double *wr[4];
+        double tile[8];
+        for (int64_t r = 0; r < nr; ++r)
+        {
+            double *w = wbuf + r * in;
+            st::to_f64(W, base + (o0 + r) * in, in, w);
+            if (dt != prec::Dtype::F64)
+                for (int64_t i = 0; i < in; ++i)
+                    w[i] = prec::round_act(dt, w[i]);
+            wr[r] = w;
+        }
+        int64_t t = 0;
+#if defined(__AVX512F__)
+        if (nr == 4 && !simd::force_scalar())
+            for (; t + 2 <= T; t += 2)
+            {
+                simd::dot8_tile42_avx512(wr, X + t * in, X + (t + 1) * in, in, tile);
+                for (int64_t r = 0; r < 4; ++r)
+                {
+                    Y[t * out + o0 + r] = prec::round_act(dt, tile[r * 2]);
+                    Y[(t + 1) * out + o0 + r] = prec::round_act(dt, tile[r * 2 + 1]);
+                }
+            }
+#else
+        (void)tile;
+#endif
+        for (; t < T; ++t) // remainder tokens / short row blocks / scalar mode
+            for (int64_t r = 0; r < nr; ++r)
+                Y[t * out + o0 + r] =
+                    prec::round_act(dt, simd::dot8(wr[r], X + t * in, in));
+    }
+
     inline void gemm_slice(const st::Tensor &W, int64_t base, const double *X, double *Y,
                            int64_t T, int64_t in, int64_t out,
                            prec::Dtype dt = prec::Dtype::F64)
     {
 #pragma omp parallel
         {
-            std::vector<double> wrow(static_cast<size_t>(in));
+            std::vector<double> wbuf(size_t(4 * in));
+            // static measured faster than dynamic here (the dequeue counter
+            // costs more than the tail imbalance saves); the assignment of
+            // blocks to threads never affects results either way
 #pragma omp for schedule(static)
-            for (int64_t o = 0; o < out; ++o)
-            {
-                st::to_f64(W, base + o * in, in, wrow.data());
-                if (dt != prec::Dtype::F64)
-                    for (int64_t i = 0; i < in; ++i)
-                        wrow[size_t(i)] = prec::round_act(dt, wrow[size_t(i)]);
-                for (int64_t t = 0; t < T; ++t)
-                    Y[t * out + o] =
-                        prec::round_act(dt, simd::dot8(wrow.data(), X + t * in, in));
-            }
+            for (int64_t ob = 0; ob < (out + 3) / 4; ++ob)
+                gemm_rows(W, base, X, Y, T, in, out, ob * 4,
+                          std::min<int64_t>(4, out - ob * 4), wbuf.data(), dt);
         }
+    }
+
+    // fully serial gemm for small per-expert problems — no OpenMP region
+    // (thousands of tiny regions per MoE forward otherwise thrash the GOMP
+    // barrier/futex path); bitwise-identical to gemm_slice
+    inline void gemm_slice_serial(const st::Tensor &W, int64_t base, const double *X,
+                                  double *Y, int64_t T, int64_t in, int64_t out,
+                                  double *wbuf, prec::Dtype dt)
+    {
+        for (int64_t ob = 0; ob < (out + 3) / 4; ++ob)
+            gemm_rows(W, base, X, Y, T, in, out, ob * 4,
+                      std::min<int64_t>(4, out - ob * 4), wbuf, dt);
     }
 
     inline void gemm(const st::Tensor &W, const double *X, double *Y, int64_t T, int64_t in,
@@ -1511,50 +1558,69 @@ namespace qwen35
             for (int64_t k = 0; k < K; ++k)
                 routed[size_t(sel_idx[size_t(t * K + k)])].push_back({t, sel_w[size_t(t * K + k)]});
 
-        std::vector<double> Xe, Ag, Au, Dn;
+        // phase 1: expert MLPs, parallel ACROSS experts with fully serial gemms
+        // inside (one OpenMP region instead of thousands of tiny ones, which
+        // thrash the GOMP barrier/futex path on MoE checkpoints)
+        std::vector<int64_t> hit;
         for (int64_t e = 0; e < E; ++e)
+            if (!routed[size_t(e)].empty())
+                hit.push_back(e);
+        std::vector<std::vector<double>> dn(static_cast<size_t>(E));
+#pragma omp parallel
+        {
+            std::vector<double> Xe, Ag, Au, wbuf(size_t(4 * std::max(H, Im)));
+#pragma omp for schedule(dynamic)
+            for (int64_t hi = 0; hi < int64_t(hit.size()); ++hi)
+            {
+                const int64_t e = hit[size_t(hi)];
+                const auto &toks = routed[size_t(e)];
+                const int64_t n = int64_t(toks.size());
+                Xe.resize(size_t(n * H));
+                Ag.resize(size_t(n * Im));
+                Au.resize(size_t(n * Im));
+                dn[size_t(e)].resize(size_t(n * H));
+                for (int64_t r = 0; r < n; ++r)
+                    std::memcpy(&Xe[size_t(r * H)], &xn[size_t(toks[size_t(r)].first * H)],
+                                size_t(H) * 8);
+                if (lw.experts_gate_up)
+                { // packed [E, 2*Im, H]; first Im rows = gate (chunk(2, dim=-1))
+                    gemm_slice_serial(*lw.experts_gate_up, e * 2 * Im * H, Xe.data(),
+                                      Ag.data(), n, H, Im, wbuf.data(), dt);
+                    gemm_slice_serial(*lw.experts_gate_up, (e * 2 * Im + Im) * H, Xe.data(),
+                                      Au.data(), n, H, Im, wbuf.data(), dt);
+                }
+                else
+                {
+                    gemm_slice_serial(*lw.exp_gate[size_t(e)], 0, Xe.data(), Ag.data(), n, H,
+                                      Im, wbuf.data(), dt);
+                    gemm_slice_serial(*lw.exp_up[size_t(e)], 0, Xe.data(), Au.data(), n, H,
+                                      Im, wbuf.data(), dt);
+                }
+                for (int64_t j = 0; j < n * Im; ++j)
+                {
+                    if (lp)
+                        Ag[size_t(j)] = rnd(rnd(silu(Ag[size_t(j)])) * Au[size_t(j)]);
+                    else
+                        Ag[size_t(j)] = silu(Ag[size_t(j)]) * Au[size_t(j)];
+                }
+                if (lw.experts_down)
+                    gemm_slice_serial(*lw.experts_down, e * H * Im, Ag.data(),
+                                      dn[size_t(e)].data(), n, Im, H, wbuf.data(), dt);
+                else
+                    gemm_slice_serial(*lw.exp_down[size_t(e)], 0, Ag.data(),
+                                      dn[size_t(e)].data(), n, Im, H, wbuf.data(), dt);
+            }
+        }
+        // phase 2: accumulate in ascending expert order (index_add_ semantics —
+        // per output element the adds arrive exactly as in HF's expert loop)
+        for (int64_t e : hit)
         {
             const auto &toks = routed[size_t(e)];
-            if (toks.empty())
-                continue;
-            const int64_t n = int64_t(toks.size());
-            Xe.resize(size_t(n * H));
-            Ag.resize(size_t(n * Im));
-            Au.resize(size_t(n * Im));
-            Dn.resize(size_t(n * H));
-            for (int64_t r = 0; r < n; ++r)
-                std::memcpy(&Xe[size_t(r * H)], &xn[size_t(toks[size_t(r)].first * H)],
-                            size_t(H) * 8);
-            if (lw.experts_gate_up)
-            { // packed [E, 2*Im, H]; first Im rows = gate (chunk(2, dim=-1))
-                gemm_slice(*lw.experts_gate_up, e * 2 * Im * H, Xe.data(), Ag.data(), n, H,
-                           Im, dt);
-                gemm_slice(*lw.experts_gate_up, (e * 2 * Im + Im) * H, Xe.data(), Au.data(),
-                           n, H, Im, dt);
-            }
-            else
+            for (size_t r = 0; r < toks.size(); ++r)
             {
-                gemm(*lw.exp_gate[size_t(e)], Xe.data(), Ag.data(), n, H, Im, dt);
-                gemm(*lw.exp_up[size_t(e)], Xe.data(), Au.data(), n, H, Im, dt);
-            }
-#pragma omp parallel for schedule(static)
-            for (int64_t j = 0; j < n * Im; ++j)
-            {
-                if (lp)
-                    Ag[size_t(j)] = rnd(rnd(silu(Ag[size_t(j)])) * Au[size_t(j)]);
-                else
-                    Ag[size_t(j)] = silu(Ag[size_t(j)]) * Au[size_t(j)];
-            }
-            if (lw.experts_down)
-                gemm_slice(*lw.experts_down, e * H * Im, Ag.data(), Dn.data(), n, Im, H, dt);
-            else
-                gemm(*lw.exp_down[size_t(e)], Ag.data(), Dn.data(), n, Im, H, dt);
-#pragma omp parallel for schedule(static)
-            for (int64_t r = 0; r < n; ++r)
-            {
-                const double wgt = toks[size_t(r)].second;
-                double *out_row = out + toks[size_t(r)].first * H;
-                const double *d = &Dn[size_t(r * H)];
+                const double wgt = toks[r].second;
+                double *out_row = out + toks[r].first * H;
+                const double *d = &dn[size_t(e)][r * size_t(H)];
                 if (lp)
                     for (int64_t j = 0; j < H; ++j)
                         out_row[j] = rnd(out_row[j] + rnd(wgt * d[j]));

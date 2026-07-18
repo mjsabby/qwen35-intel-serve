@@ -87,4 +87,54 @@ namespace simd
         return dot8_scalar(a, b, n);
     }
 
+#if defined(__AVX512F__)
+    // 4-row x 2-column register tile of dot8s: out[r*2 + c] = dot8(w_r, x_c, n).
+    // Every output element keeps its own 8-lane fma chain in exactly dot8's
+    // order — the tile only SHARES the w/x vector loads across elements
+    // (12 fmas per 6 loads instead of 1 per 2, and x streams once per 4 rows),
+    // so the results are bitwise identical to eight separate dot8 calls.
+    inline void dot8_tile42_avx512(const double *const w[4], const double *x0,
+                                   const double *x1, int64_t n, double out[8])
+    {
+        __m512d a00 = _mm512_setzero_pd(), a01 = _mm512_setzero_pd();
+        __m512d a10 = _mm512_setzero_pd(), a11 = _mm512_setzero_pd();
+        __m512d a20 = _mm512_setzero_pd(), a21 = _mm512_setzero_pd();
+        __m512d a30 = _mm512_setzero_pd(), a31 = _mm512_setzero_pd();
+        int64_t i = 0;
+        for (; i + 8 <= n; i += 8)
+        {
+            const __m512d xv0 = _mm512_loadu_pd(x0 + i);
+            const __m512d xv1 = _mm512_loadu_pd(x1 + i);
+            __m512d wv = _mm512_loadu_pd(w[0] + i);
+            a00 = _mm512_fmadd_pd(wv, xv0, a00);
+            a01 = _mm512_fmadd_pd(wv, xv1, a01);
+            wv = _mm512_loadu_pd(w[1] + i);
+            a10 = _mm512_fmadd_pd(wv, xv0, a10);
+            a11 = _mm512_fmadd_pd(wv, xv1, a11);
+            wv = _mm512_loadu_pd(w[2] + i);
+            a20 = _mm512_fmadd_pd(wv, xv0, a20);
+            a21 = _mm512_fmadd_pd(wv, xv1, a21);
+            wv = _mm512_loadu_pd(w[3] + i);
+            a30 = _mm512_fmadd_pd(wv, xv0, a30);
+            a31 = _mm512_fmadd_pd(wv, xv1, a31);
+        }
+        auto hsum = [](__m512d v)
+        {
+            alignas(64) double l[8];
+            _mm512_store_pd(l, v);
+            return (((l[0] + l[1]) + (l[2] + l[3])) + ((l[4] + l[5]) + (l[6] + l[7])));
+        };
+        const __m512d accs[8] = {a00, a01, a10, a11, a20, a21, a30, a31};
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 2; ++c)
+            {
+                double tail = 0;
+                const double *x = c ? x1 : x0;
+                for (int64_t j = i; j < n; ++j)
+                    tail = std::fma(w[r][j], x[j], tail);
+                out[r * 2 + c] = hsum(accs[size_t(r * 2 + c)]) + tail;
+            }
+    }
+#endif
+
 } // namespace simd

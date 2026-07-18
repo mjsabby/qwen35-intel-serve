@@ -14,6 +14,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+
 #include "json.hpp"
 
 namespace st
@@ -127,13 +131,24 @@ namespace st
 
     // copy one contiguous run of `count` elements starting at flat element index
     // `offset` into an f64 buffer — the only accessor the model needs.
+    // All conversions are EXACT (bf16/f16/f32 ⊂ f64), so the AVX-512 fast paths
+    // below are bitwise-identical to the scalar loops — no order, no rounding.
     inline void to_f64(const Tensor &t, int64_t offset, int64_t count, double *dst)
     {
         const uint8_t *base = t.data + size_t(offset) * dtype_size(t.dtype);
+        int64_t i = 0;
         switch (t.dtype)
         {
         case DType::BF16:
-            for (int64_t i = 0; i < count; ++i)
+#if defined(__AVX512F__)
+            for (; i + 8 <= count; i += 8)
+            {
+                __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(base + 2 * i));
+                __m256i w = _mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16);
+                _mm512_storeu_pd(dst + i, _mm512_cvtps_pd(_mm256_castsi256_ps(w)));
+            }
+#endif
+            for (; i < count; ++i)
             {
                 uint16_t v;
                 std::memcpy(&v, base + 2 * i, 2);
@@ -141,7 +156,14 @@ namespace st
             }
             break;
         case DType::F16:
-            for (int64_t i = 0; i < count; ++i)
+#if defined(__AVX512F__) && defined(__F16C__)
+            for (; i + 8 <= count; i += 8)
+            {
+                __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(base + 2 * i));
+                _mm512_storeu_pd(dst + i, _mm512_cvtps_pd(_mm256_cvtph_ps(h)));
+            }
+#endif
+            for (; i < count; ++i)
             {
                 uint16_t v;
                 std::memcpy(&v, base + 2 * i, 2);
@@ -149,7 +171,13 @@ namespace st
             }
             break;
         case DType::F32:
-            for (int64_t i = 0; i < count; ++i)
+#if defined(__AVX512F__)
+            for (; i + 8 <= count; i += 8)
+                _mm512_storeu_pd(
+                    dst + i,
+                    _mm512_cvtps_pd(_mm256_loadu_ps(reinterpret_cast<const float *>(base + 4 * i))));
+#endif
+            for (; i < count; ++i)
             {
                 float f;
                 std::memcpy(&f, base + 4 * i, 4);
