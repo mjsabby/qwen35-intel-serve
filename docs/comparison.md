@@ -12,7 +12,7 @@ each project's own README.
 | `qwen-intel-serve` (this repo) | `/home/muks/qwen-intel-serve` | safetensors BF16 / Q8_0 | Python serving frontend, MTP, vision |
 | `qwen35-f64-oracle` | `/home/muks/qwen35-f64-oracle` | safetensors BF16 / Q8_0 | sibling branch off the same CPU oracle; `--fast-prefill` |
 | `irun` | `/home/muks/code/irun` | BF16 GGUF | no Python, Qwen + Gemma4, OpenAI API |
-| llama.cpp SYCL | recorded on this box | Q8_K_XL / BF16 GGUF | numbers from `/home/muks/Running-Qwen3.6-MTP-27B-on-two-B70s.md` |
+| llama.cpp SYCL | `/home/muks/llama.cpp` @ `571d0d540` | Q8_K_XL / BF16 GGUF | built here with the runbook's flags; driven over the same token ids |
 
 ## Method
 
@@ -35,13 +35,36 @@ timed at the same context depth.
 # irun
 ./build/irun-chat <Qwen3.6-27B-BF16.gguf> build/ops.bin.bin \
   --ids-file ids_2048.txt -n 33 -W 2 --greedy --ctx 4096
+
+# llama.cpp SYCL — /completion takes `prompt` as a token-id ARRAY, so it sees
+# byte-for-byte the same ids as the other three, with no tokenizer in the way
+./build-sycl-bench/bin/llama-server -m Qwen3.6-27B-BF16.gguf -ngl 99 \
+  -c 4096 -np 1 -sm layer -fa off -ub 512 --port 8099
+curl -s localhost:8099/completion -d '{"prompt":[248046,27502,...],
+  "n_predict":32,"temperature":0,"cache_prompt":false}' | jq .timings
 ```
 
-The llama.cpp rows are the previously recorded `llama-bench` results for this
-same box and model (`-sm layer`, q8_0 KV, pp512/tg128); they were not re-run
-here, and llama.cpp's prompt is its own synthetic pp512, not this token
-stream. Treat them as the order-of-magnitude reference they are, not as a
-digit-for-digit match to the other three rows.
+llama.cpp was built here with the runbook's own flags — `GGML_SYCL_F16=ON`,
+`GGML_SYCL_DEVICE_ARCH=bmg` (AOT), `GGML_NATIVE=ON`, icx/icpx, Release — and
+its reported `prompt_per_second` / `predicted_per_second` are used directly.
+KV stays unquantized to match this engine's BF16 cache. Two things about that
+build are worth recording:
+
+- **`-sm tensor` is no longer usable here.** This revision rejects it without
+  flash attention (`SPLIT_MODE_TENSOR requires flash_attn to be enabled`), and
+  with `-fa on` a 27B BF16 512-token prefill did not finish in 20 minutes,
+  spinning one CPU core with both GPUs idle. Everything below is `-sm layer`,
+  which is llama.cpp's own general recommendation.
+- **`-fa off` is the better prefill setting** (BF16 pp2048 1305 vs 1039), as
+  the runbook predicted, but flash attention made no measurable difference to
+  decode here (9.94 vs 9.91) — the runbook's "+55% tg" came from tensor split,
+  which is exactly what is unavailable.
+
+These numbers supersede the `llama-bench` figures quoted in
+`/home/muks/Running-Qwen3.6-MTP-27B-on-two-B70s.md` (Q8 pp512 817.8 / tg 13.30,
+BF16 pp512 850.7 / tg 9.58). BF16 lands close to the old figure; Q8 prefill
+measures much lower on this revision. Different llama.cpp build, different
+harness, so treat the runbook values as historical.
 
 ## Qwen3.6-27B, 2 GPUs, batch 1
 
@@ -50,38 +73,41 @@ Prefill (prompt tok/s):
 | engine | BF16 pp512 | BF16 pp2048 | Q8 pp512 | Q8 pp2048 |
 |---|---:|---:|---:|---:|
 | this repo, before the GDN scan work | 408.5 | 454.2 | 366.6 | 424.0 |
-| **this repo, after** | **970.6** | **1064.0** | **743.1** | **920.3** |
+| **this repo, after** | **970.6** | 1064.0 | **743.1** | **920.3** |
 | qwen35-f64-oracle | 757.9 | 852.5 | 609.3 | 774.4 |
 | irun | 497.3 | 520.1 | n/a (BF16 only) | n/a |
-| llama.cpp SYCL | 850.7 (pp512) | — | 817.8 (pp512) | — |
+| llama.cpp SYCL | 910.4 | **1305.2** | 459.1 | 619.3 |
 
 Decode (generated tok/s at that depth):
 
 | engine | BF16 @512 | BF16 @2048 | Q8 @512 | Q8 @2048 |
 |---|---:|---:|---:|---:|
 | this repo, before | 15.95 | 16.86 | 25.21 | 27.57 |
-| **this repo, after** | **16.40** | **17.38** | **26.60** | **29.24** |
+| **this repo, after** | 16.40 | 17.38 | **26.60** | **29.24** |
 | qwen35-f64-oracle | 14.1 | 12.0 | 21.4 | 16.8 |
-| irun | 19.0 | 18.9 | n/a | n/a |
-| llama.cpp SYCL | 9.58 (tg128) | — | 13.30 (tg128) | — |
+| irun | **19.0** | **18.9** | n/a | n/a |
+| llama.cpp SYCL | 9.94 | 9.81 | 13.77 | 13.51 |
 
 Reading the table:
 
-- **Decode is this repo's strongest axis.** Q8 at 29.2 tok/s is 2.2x
-  llama.cpp's Q8 tg and 1.74x the sibling branch at the same depth. It also
-  holds up with depth: 26.6 -> 29.2 tok/s from 512 to 2048, where the sibling
-  branch falls 21.4 -> 16.8 and llama.cpp's own base decode is well under
-  half its bandwidth roofline.
-- **Prefill was the weak axis and is no longer.** The scan rewrite below took
-  BF16 pp512 from 408 to 971 tok/s and pp2048 to 1064, past both private
-  engines and past llama.cpp's pp512 figure. Q8 pp2048 (920) also clears
-  llama.cpp's Q8 pp512 (818); Q8 pp512 (743) does not, and that gap is the
-  dequant-to-scratch cost discussed in `remaining-work.md`.
-- **irun** still wins BF16 decode (18.9 vs our 17.4) and is now well behind on
-  prefill; its Qwen prefill loops the decode kernels per token, which is why
-  it scales so flatly from 512 to 2048 (497 -> 520).
-- llama.cpp is beaten by every private engine on decode, which matches its own
-  runbook: base decode there is ~30-35% of one card's bandwidth.
+- **Decode is this repo's strongest axis.** Q8 at 29.2 tok/s is 2.16x
+  llama.cpp's Q8 and 1.74x the sibling branch at the same depth, and it holds
+  up with depth (26.6 -> 29.2 from 512 to 2048) where the sibling branch falls
+  21.4 -> 16.8. llama.cpp's decode is flat and low in both dtypes, well under
+  half its bandwidth roofline, as its own runbook says.
+- **irun still wins BF16 decode** (18.9 vs our 17.4). It is now far behind on
+  prefill: its Qwen prefill loops the decode kernels per token, which is why
+  it barely scales from 512 to 2048 (497 -> 520).
+- **Q8 prefill is ours by a wide margin** — 743/920 against llama.cpp's
+  459/619. llama.cpp's quantized prefill runs its MMQ/dequant kernels and pays
+  for it; this engine dequantizes to a BF16 scratch and keeps most of the BF16
+  GEMM speed.
+- **BF16 prefill is llama.cpp's.** We take pp512 (971 vs 910), but it wins
+  pp2048 outright: **1305 vs our 1064**, and its lead grows with batch — a
+  clean oneDNN/XMX GEMM over a pure BF16 weight path is very hard to beat on
+  the widest shapes. This is the one axis where the scan rewrite closed the
+  gap but did not pass it, and it is the honest headline: this engine leads
+  three of the four prefill/decode quadrants, not all four.
 
 Decode moved slightly too (Q8 27.6 -> 29.2 at depth 2048). The scan is on the
 decode path as well, at T=1, where the SLM staging still removes the
@@ -196,4 +222,14 @@ cmp lpd0.npy lpd1.npy
 # any tier against the float64 oracle
 ./build/qwen35-oracle --model Qwen/Qwen3.5-0.8B --ids "$IDS" --out oracle_dir
 python py/diff_gpu_oracle.py lpd4.npy oracle_dir
+
+# llama.cpp SYCL over the same ids (starts and stops its own server)
+python tools/llamacpp_bench.py layer
 ```
+
+`tools/llamacpp_bench.py` holds the llama.cpp side: it starts `llama-server`
+per configuration, POSTs the token-id arrays from `ids_512.txt`/`ids_2048.txt`
+to `/completion`, takes the median of repeated runs with `cache_prompt` off,
+and always shuts the server down with SIGTERM (a hard-killed two-GPU process
+wedges the next Level-Zero context on this box). Point `BIN` at your own
+build.

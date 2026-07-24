@@ -237,10 +237,14 @@ to the pp512/pp2048 rows. The MTP and 35B-A3B rows predate the Gated DeltaNet
 scan rewrite and understate current prefill.
 
 [docs/comparison.md](docs/comparison.md) is the head-to-head against the two
-other B70 Qwen engines on this box and against llama.cpp's recorded SYCL
-numbers, on identical token streams. Optional `--llama-pp`/`--llama-tg` values
-print ratios without discovering or inspecting another runtime; the CPU
-llama.cpp baseline is in [notes/llamacpp_setup.md](notes/llamacpp_setup.md).
+other B70 Qwen engines on this box and against llama.cpp's SYCL backend, all
+on identical token streams. Short version for 27B on two cards: this engine
+leads Q8 prefill (743/920 vs llama.cpp's 459/619) and decode in both dtypes
+(Q8 29.2 vs 13.5 tok/s), `irun` leads BF16 decode, and llama.cpp leads BF16
+prefill at the wider batch (1305 vs 1064 at pp2048). Optional
+`--llama-pp`/`--llama-tg` values print ratios without discovering another
+runtime; the CPU baseline is in
+[notes/llamacpp_setup.md](notes/llamacpp_setup.md).
 
 Long-context ingestion, depth curves, and retrieval are a separate harness:
 

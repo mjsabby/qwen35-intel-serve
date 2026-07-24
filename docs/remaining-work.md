@@ -169,17 +169,25 @@ production-proven until at least the 35B Q8 full ingest and its retrieval
 check complete. Output comparison between chunk sizes is also not implemented
 yet (`--chunk` is a construction parameter, so it needs two engine instances).
 
-### 2. B70-to-B70 comparison — done for the private engines
+### 2. B70-to-B70 comparison — done
 
 [docs/comparison.md](comparison.md) records the head-to-head against
-`/home/muks/code/irun` and `/home/muks/qwen35-f64-oracle` on identical token
-streams, with raw commands. Summary: this repo now leads prefill and Q8
-decode; irun still leads BF16 decode.
+`/home/muks/code/irun`, `/home/muks/qwen35-f64-oracle`, and llama.cpp's SYCL
+backend, all on identical token streams, with raw commands. llama.cpp was
+rebuilt here with the runbook's own flags and driven through `llama-server`'s
+`/completion`, which accepts a token-id array, so no tokenizer sits between
+the engines.
 
-Remaining: llama.cpp SYCL was quoted from the runbook already on this box, not
-re-run on the same token stream. Re-running it is the last piece. Match model,
-quantization, token count, prompt IDs, context depth, GPU count, and decode
-length; record raw commands and medians.
+This engine leads three of the four prefill/decode quadrants: Q8 prefill
+(743/920 vs 459/619), Q8 decode (26.6/29.2 vs 13.8/13.5) and BF16 decode
+against llama.cpp (16.4/17.4 vs 9.9/9.8). It does **not** lead BF16 prefill at
+the wider batch — llama.cpp does pp2048 at 1305 tok/s against our 1064, and
+its lead grows with batch size. `irun` still leads BF16 decode outright.
+
+Two build facts worth carrying forward: this llama.cpp revision refuses
+`-sm tensor` without flash attention, and with it a 27B BF16 prefill did not
+finish in 20 minutes on this box, so the runbook's tensor-split numbers are
+not currently reproducible. Everything measured is `-sm layer`.
 
 ### 3. Live Responses and Anthropic agent loops — done
 
@@ -225,6 +233,14 @@ and the cross-card reduction, shared the remaining fifth. Rewriting it
 pp2048 from 454 to 1064 tok/s and pp512 from 409 to 971. See
 [docs/comparison.md](comparison.md) for the tier sweep, the oracle scores, and
 the determinism argument.
+
+It is not enough to take BF16 prefill, though: llama.cpp does the same shape
+at 1305 tok/s (measured, same token stream) against our 1064, and its margin
+widens with batch. Its BF16 path is a straight oneDNN/XMX GEMM over unpacked
+weights with no scan to amortize; ours pays for 48 recurrent layers. Closing
+that needs the chunked delta rule below, not more tuning of the sequential
+scan. Q8 prefill is the reverse — we are 1.5-1.6x ahead there, because
+llama.cpp's quantized prefill runs its own MMQ/dequant kernels.
 
 Next levers on that kernel, in order of expected value:
 
