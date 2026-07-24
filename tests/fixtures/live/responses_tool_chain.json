@@ -1,0 +1,71 @@
+{
+  "id": "resp_13dec82ed04346429f1fb681",
+  "object": "response",
+  "created_at": 1784930755,
+  "status": "completed",
+  "incomplete_details": null,
+  "error": null,
+  "model": "Qwen/Qwen3.5-0.8B",
+  "output": [
+    {
+      "type": "message",
+      "id": "msg_13dec82ed04346429f1fb681",
+      "status": "completed",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "The weather in Paris is currently 18 degrees Celsius and clear.",
+          "annotations": []
+        }
+      ]
+    }
+  ],
+  "usage": {
+    "input_tokens": 331,
+    "input_tokens_details": {
+      "cached_tokens": 274,
+      "cache_write_tokens": 57
+    },
+    "output_tokens": 16,
+    "output_tokens_details": {
+      "reasoning_tokens": 0
+    },
+    "total_tokens": 347,
+    "ttft_s": 0.0743,
+    "prefill_tok_s": 767.14,
+    "decode_tok_s": 162.27
+  },
+  "instructions": null,
+  "metadata": {},
+  "parallel_tool_calls": true,
+  "previous_response_id": "resp_d8f6cd4c5912448d9f8f8a34",
+  "temperature": 0,
+  "top_p": null,
+  "max_output_tokens": 96,
+  "tool_choice": "auto",
+  "tools": [
+    {
+      "type": "function",
+      "name": "get_weather",
+      "description": "Get the current temperature for a city.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "city": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "city"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "text": {
+    "format": {
+      "type": "text"
+    }
+  }
+}

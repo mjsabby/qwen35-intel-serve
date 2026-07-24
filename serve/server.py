@@ -28,6 +28,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -577,7 +578,14 @@ def create_app(engine: Engine, tokenizer, model_id: str, defaults,
     rejected (the speculative models are the only ones resident, and there is
     no speculative media-prefill path)."""
     from .media import EmbedCache
-    app = FastAPI()
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        yield
+        # Stop admitting new /v1 work; uvicorn waits for in-flight responses.
+        _app.state.draining = True
+
+    app = FastAPI(lifespan=_lifespan)
     metrics = _Metrics()
     app.state.metrics = metrics
     app.state.draining = False
@@ -849,11 +857,6 @@ def create_app(engine: Engine, tokenizer, model_id: str, defaults,
         if not done.get("logprobs"):
             return None
         return {"content": _lp_content(done["logprobs"])}
-
-    @app.on_event("shutdown")
-    def _drain():
-        # Stop admitting new /v1 work; uvicorn waits for in-flight responses.
-        app.state.draining = True
 
     @app.get("/health")
     def health():

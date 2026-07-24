@@ -187,22 +187,16 @@ const char *oracle_last_error()
     return last_error.c_str();
 }
 
-// Keep the mature serving signature stable. Qwen vision is loaded from the
-// checkpoint itself, so mmproj/mmproj_place are reserved compatibility fields.
+// Qwen's visual tower ships inside the checkpoint, so there is no separate
+// projector file or placement policy to configure.
 void *oracle_open(const char *model, int gpus, int64_t max_seq, int64_t chunk,
-                  int q8, int flash_prefill, int /*mmproj_place*/, int verbose,
-                  const char *mmproj)
+                  int q8, int flash_prefill, int verbose)
 {
     try
     {
         if (!model || !*model)
         {
             throw std::runtime_error("oracle_open: model is empty");
-        }
-        if (mmproj && *mmproj)
-        {
-            throw std::runtime_error(
-                "Qwen uses its in-checkpoint visual tower; --mmproj is invalid");
         }
         auto context = std::make_unique<Context>();
         context->resolved = resolve_model(model);
@@ -382,23 +376,6 @@ int64_t oracle_forward_vision(
         last_error = e.what();
         return -1;
     }
-}
-
-void oracle_mmproj_load(void *)
-{
-}
-
-void oracle_mmproj_free(void *)
-{
-}
-
-int64_t oracle_forward_media(void *, const int32_t *, int64_t, int,
-                             const uint8_t *, const int64_t *, int,
-                             const double *, const int64_t *, float *)
-{
-    last_error =
-        "multimodal forward is not available in this build of the Qwen engine";
-    return -1;
 }
 
 // Guided JSON/schema constraints are model-neutral and run on CPU.

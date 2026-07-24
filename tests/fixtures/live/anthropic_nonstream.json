@@ -1,0 +1,21 @@
+{
+  "id": "msg_0689646cf17e49118b96de69",
+  "type": "message",
+  "role": "assistant",
+  "model": "Qwen/Qwen3.5-0.8B",
+  "content": [
+    {
+      "type": "text",
+      "text": "ping"
+    }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 19,
+    "output_tokens": 1,
+    "cache_read_input_tokens": 4,
+    "ttft_s": 0.0124,
+    "prefill_tok_s": 1208.4
+  }
+}

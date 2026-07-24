@@ -1,0 +1,52 @@
+{
+  "id": "resp_2c5f2e33d41f40cca587dc5f",
+  "object": "response",
+  "created_at": 1784930754,
+  "status": "completed",
+  "incomplete_details": null,
+  "error": null,
+  "model": "Qwen/Qwen3.5-0.8B",
+  "output": [
+    {
+      "type": "message",
+      "id": "msg_2c5f2e33d41f40cca587dc5f",
+      "status": "completed",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "ping",
+          "annotations": []
+        }
+      ]
+    }
+  ],
+  "usage": {
+    "input_tokens": 19,
+    "input_tokens_details": {
+      "cached_tokens": 0,
+      "cache_write_tokens": 19
+    },
+    "output_tokens": 1,
+    "output_tokens_details": {
+      "reasoning_tokens": 0
+    },
+    "total_tokens": 20,
+    "ttft_s": 0.0835,
+    "prefill_tok_s": 227.47
+  },
+  "instructions": null,
+  "metadata": {},
+  "parallel_tool_calls": true,
+  "previous_response_id": null,
+  "temperature": 0,
+  "top_p": null,
+  "max_output_tokens": 64,
+  "tool_choice": "auto",
+  "tools": [],
+  "text": {
+    "format": {
+      "type": "text"
+    }
+  }
+}

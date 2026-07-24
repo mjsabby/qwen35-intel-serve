@@ -1,0 +1,73 @@
+event: response.created
+data: {"type": "response.created", "sequence_number": 1, "response": {"id": "resp_fb7779fd8a864d5da2188683", "object": "response", "created_at": 1784930755, "status": "in_progress", "incomplete_details": null, "error": null, "model": "Qwen/Qwen3.5-0.8B", "output": [], "usage": null, "instructions": null, "metadata": {}, "parallel_tool_calls": true, "previous_response_id": null, "temperature": 0, "top_p": null, "max_output_tokens": 64, "tool_choice": "auto", "tools": [], "text": {"format": {"type": "text"}}}}
+
+event: response.in_progress
+data: {"type": "response.in_progress", "sequence_number": 2, "response": {"id": "resp_fb7779fd8a864d5da2188683", "object": "response", "created_at": 1784930755, "status": "in_progress", "incomplete_details": null, "error": null, "model": "Qwen/Qwen3.5-0.8B", "output": [], "usage": null, "instructions": null, "metadata": {}, "parallel_tool_calls": true, "previous_response_id": null, "temperature": 0, "top_p": null, "max_output_tokens": 64, "tool_choice": "auto", "tools": [], "text": {"format": {"type": "text"}}}}
+
+event: response.output_item.added
+data: {"type": "response.output_item.added", "sequence_number": 3, "output_index": 0, "item": {"type": "message", "id": "msg_fb7779fd8a864d5da2188683", "status": "in_progress", "role": "assistant", "content": []}}
+
+event: response.content_part.added
+data: {"type": "response.content_part.added", "sequence_number": 4, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 5, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": "I", "logprobs": []}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 6, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": "'m", "logprobs": []}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 7, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": " ready", "logprobs": []}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 8, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": " to", "logprobs": []}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 9, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": " help", "logprobs": []}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 10, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": "!", "logprobs": []}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 11, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": " What", "logprobs": []}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 12, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": " would", "logprobs": []}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 13, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": " you", "logprobs": []}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 14, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": " like", "logprobs": []}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 15, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": " to", "logprobs": []}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 16, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": " count", "logprobs": []}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 17, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": " or", "logprobs": []}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 18, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": " do", "logprobs": []}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 19, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": "?", "logprobs": []}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "sequence_number": 20, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "delta": " \ud83d\ude0a", "logprobs": []}
+
+event: response.output_text.done
+data: {"type": "response.output_text.done", "sequence_number": 21, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "text": "I'm ready to help! What would you like to count or do? \ud83d\ude0a", "logprobs": []}
+
+event: response.content_part.done
+data: {"type": "response.content_part.done", "sequence_number": 22, "item_id": "msg_fb7779fd8a864d5da2188683", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "I'm ready to help! What would you like to count or do? \ud83d\ude0a", "annotations": []}}
+
+event: response.output_item.done
+data: {"type": "response.output_item.done", "sequence_number": 23, "output_index": 0, "item": {"type": "message", "id": "msg_fb7779fd8a864d5da2188683", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": "I'm ready to help! What would you like to count or do? \ud83d\ude0a", "annotations": []}]}}
+
+event: response.completed
+data: {"type": "response.completed", "sequence_number": 24, "response": {"id": "resp_fb7779fd8a864d5da2188683", "object": "response", "created_at": 1784930755, "status": "completed", "incomplete_details": null, "error": null, "model": "Qwen/Qwen3.5-0.8B", "output": [{"type": "message", "id": "msg_fb7779fd8a864d5da2188683", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": "I'm ready to help! What would you like to count or do? \ud83d\ude0a", "annotations": []}]}], "usage": {"input_tokens": 18, "input_tokens_details": {"cached_tokens": 3, "cache_write_tokens": 15}, "output_tokens": 17, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 35, "ttft_s": 0.0146, "prefill_tok_s": 1028.3, "decode_tok_s": 195.18}, "instructions": null, "metadata": {}, "parallel_tool_calls": true, "previous_response_id": null, "temperature": 0, "top_p": null, "max_output_tokens": 64, "tool_choice": "auto", "tools": [], "text": {"format": {"type": "text"}}}}
+
+

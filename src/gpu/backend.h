@@ -214,6 +214,18 @@ class Backend
     // sealing so prompt-dependent MoE routing cannot grow them at request
     // time.
     virtual void reserve_q8_activations(int dev, int64_t elements) = 0;
+    // Reserve every depth-dependent attention scratch surface for the widest
+    // chunk this model will ever run at its deepest position. Prewarm's own
+    // forwards do NOT reach the high-water mark: they execute exactly two
+    // shapes (widest chunk at max depth, one token at max depth), while these
+    // buffers are sized from the *product* of the query block and the context
+    // length and are exact-fit, so an intermediate depth reallocates. That is
+    // what aborted a sealed long-context ingest: a short multi-token prefill
+    // against a deep cache -- the prefix-reuse shape every follow-up turn of a
+    // long conversation produces. The backend owns the sizing rules, so it is
+    // given the model's shape rather than a byte count.
+    virtual void reserve_attn_scratch(int dev, int64_t chunk, int64_t heads,
+                                      int64_t max_seq) = 0;
 
     // ---- Q8_0 weight tier (serving; NOT the bf16 twin contract — a separate
     // accuracy class gated against llama.cpp-Q8_0 on the same bit-identical

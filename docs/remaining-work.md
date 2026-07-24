@@ -8,19 +8,19 @@ paths that are correct but not yet optimal.
 
 ## Scope constraint
 
-The user explicitly required: **do not inspect any other repository**.
-During this pass, the only external repository consulted was the permitted
-reference:
+The original pass was told **not to inspect any other repository** and used
+only `/home/muks/code/gemma-f64-oracle`. That constraint was lifted for the
+second pass: the user asked for a head-to-head against `/home/muks/code/irun`
+and `/home/muks/qwen35-f64-oracle`, both of which were built and run here.
+The result is [docs/comparison.md](comparison.md).
 
-```text
-/home/muks/code/gemma-f64-oracle
-```
-
-Continue to work from this repository and that reference only. In particular,
-do not inspect or run a llama.cpp checkout unless the user explicitly changes
-the constraint. `notes/llamacpp_setup.md` is evidence already inside this
-repository and is safe to use. `tools/bench.sh` accepts externally supplied
+Still not inspected or run: a llama.cpp checkout. The llama.cpp figures quoted
+in the comparison come from evidence already on this box
+(`notes/llamacpp_setup.md` for CPU, `/home/muks/Running-Qwen3.6-MTP-27B-on-two-B70s.md`
+for the SYCL B70 runbook). `tools/bench.sh` still accepts externally supplied
 `--llama-pp`/`--llama-tg` numbers without discovering another installation.
+Re-running llama.cpp SYCL on the exact same token stream is the one remaining
+gap in that comparison.
 
 ## Current environment
 
@@ -122,70 +122,81 @@ Current recommended modes:
 
 ## Priority 0: proof still required
 
-### 1. Real long-context ingestion and quality
+### 1. Real long-context ingestion and quality — tooling done, coverage partial
 
-Run actual chunked prefills rather than only the depth prewarm:
+`tools/longctx.sh` now does this: it feeds a real multi-chunk prompt through
+the serving path, times every chunk, measures decode at several real depths,
+plants needles at known fractions of the target and retrieves them, and keeps
+allocation seal mode 2 armed throughout.
 
-- 27B BF16 near 98K;
-- 27B BF16 MTP near 81K;
-- 27B Q8 one-card near 16K;
-- 27B Q8 two-card near 262K;
-- 35B-A3B Q8 near 262K.
+```bash
+./tools/longctx.sh --model Qwen/Qwen3.6-27B --gpus 2 --target 96000 \
+  --needles 4 --decode-at 8192,32768,65536 --json-out out.json
+```
 
-Add benchmark support for:
+**The first real run found a production bug.** The attention tiers size their
+score/probability surfaces from the query block times the context length and
+fit them exactly, so an *intermediate* depth reallocates — and prewarm never
+reaches one, because it executes only the widest chunk at max depth (which
+routes to the streaming flash tier) and one token at max depth (which routes
+to split-decode). A sealed server therefore aborted partway through a 96K
+ingest, on the short-prefill-against-a-deep-cache shape that prefix reuse
+produces on every follow-up turn of a long conversation. Fixed by
+`Backend::reserve_attn_scratch`, called from `GpuModel::prewarm_scratch`,
+which takes those surfaces to their bounded ceilings before sealing. This is
+the strongest argument yet for keeping seal mode 2 on by default.
 
-- elapsed time and effective prompt throughput per chunk;
-- decode rate at several real depths;
-- allocation-seal survival throughout the ingest;
-- a deterministic needle/retrieval probe at multiple locations;
-- output comparison between one-shot and chunked ingestion where both fit.
+**27B BF16, two cards, 96,000 real tokens — passes.** 146.8 s end to end
+(654 tok/s averaged over the whole ingest), 4/4 needles recovered from ~19K,
+~38K, ~58K and ~77K, seal mode 2 armed throughout, 1.62 / 2.85 GiB free at the
+end. The depth curves are the useful part:
 
-Do not describe 262K as fully production-proven until at least the 35B Q8
-full ingest and a retrieval check complete. Expect this to be a long-running
-GPU test; keep user-visible progress updates active.
+| depth | per-chunk prefill | decode |
+|---:|---:|---:|
+| ~8K | 922 tok/s | 16.75 tok/s |
+| ~33K | 757 tok/s | 15.72 tok/s |
+| ~66K | 572 tok/s | 13.45 tok/s |
+| ~96K | 462 tok/s | 11.33 tok/s |
 
-### 2. B70-to-B70 llama.cpp comparison
+Both fall by roughly a third from 8K to 96K, which is the full-attention
+O(N²) term arriving — the Gated DeltaNet state is O(1) in depth, so this is
+attention, not the scan. That is the measurement the "depth-sensitive
+attention" item below was waiting on.
 
-The user's desired end state includes beating llama.cpp. The current evidence
-only compares B70 execution with the CPU baseline already stored here.
+Still to run: 27B BF16 MTP near 81K, 27B Q8 one-card near 16K, 27B Q8 two-card
+near 262K, and 35B-A3B Q8 near 262K. Do not describe 262K as fully
+production-proven until at least the 35B Q8 full ingest and its retrieval
+check complete. Output comparison between chunk sizes is also not implemented
+yet (`--chunk` is a construction parameter, so it needs two engine instances).
 
-Because of the repository constraint, the next session must either:
+### 2. B70-to-B70 comparison — done for the private engines
 
-1. ask the user for independently measured llama.cpp SYCL pp/tg numbers and
-   feed them to:
+[docs/comparison.md](comparison.md) records the head-to-head against
+`/home/muks/code/irun` and `/home/muks/qwen35-f64-oracle` on identical token
+streams, with raw commands. Summary: this repo now leads prefill and Q8
+decode; irun still leads BF16 decode.
 
-   ```bash
-   ./tools/bench.sh ... --llama-pp VALUE --llama-tg VALUE
-   ```
+Remaining: llama.cpp SYCL was quoted from the runbook already on this box, not
+re-run on the same token stream. Re-running it is the last piece. Match model,
+quantization, token count, prompt IDs, context depth, GPU count, and decode
+length; record raw commands and medians.
 
-2. or obtain explicit permission before accessing a llama.cpp checkout.
+### 3. Live Responses and Anthropic agent loops — done
 
-Match model, quantization, token count, prompt IDs, context depth, GPU count,
-and decode length. Record raw commands and medians; do not compare mismatched
-prompt lengths as if they were equivalent.
+`tests/live_api_tests.py` drives a real server over HTTP/SSE and passes 65/65:
+Responses and Anthropic streaming and non-streaming framing, event ordering
+and sequence numbering, tool call plus tool-result replay and a second
+assistant turn, `previous_response_id` chaining (and its 404), Anthropic
+`tool_use`/`tool_result`, `count_tokens`, reasoning separation, guided JSON
+Schema, and client disconnect mid-stream followed by a clean next request.
 
-### 3. Live Responses and Anthropic agent loops
+It records wire fixtures to `tests/fixtures/live`, and `tests/serve_tests.py`
+gained 18 GPU-free framing gates that drive both SSE framers over a canned
+delta sequence and assert the event grammar (28/28 -> 46/46).
 
-Live HTTP validation currently covers:
-
-- `/health`;
-- ordinary Chat Completions with clean Qwen EOS handling;
-- strict JSON Schema (`{"ok": true}`);
-- `tool_choice:"required"` translated to an OpenAI `tool_calls` item.
-
-The Responses and Anthropic adapters pass host tests but need complete live
-round trips:
-
-- streaming and non-streaming framing;
-- tool call, tool result replay, and second assistant turn;
-- Responses `previous_response_id`;
-- Anthropic `tool_use`/`tool_result`;
-- reasoning fields;
-- disconnect cancellation;
-- guided JSON under MTP.
-
-Prefer SDK-driven tests plus captured wire fixtures so regressions can enter
-`tests/serve_tests.py` without requiring a GPU for every run.
+The same suite passes 65/65 again with `--mtp`, which covers guided JSON and
+every tool path under speculative decoding. Not yet covered: running it
+against a 27B rather than the 0.8B bring-up model.
 
 ### 4. Soak and failure testing
 
@@ -205,11 +216,32 @@ return to their expected state after cancellation.
 
 ## Priority 1: performance
 
+### Prefill — the Gated DeltaNet scan was the whole story (fixed)
+
+Phase attribution (`ORACLE_GPU_PROBE`, added this pass) put the recurrent scan
+at **81% of 27B BF16 pp2048** — everything else, including both matmul classes
+and the cross-card reduction, shared the remaining fifth. Rewriting it
+(SLM-resident head state plus cooperating lanes per output column) took BF16
+pp2048 from 454 to 1064 tok/s and pp512 from 409 to 971. See
+[docs/comparison.md](comparison.md) for the tier sweep, the oracle scores, and
+the determinism argument.
+
+Next levers on that kernel, in order of expected value:
+
+- the two state passes per token are still separate read-modify-writes; fusing
+  them needs the `decay` multiply folded into pass 2, which changes rounding;
+- `LPD=8` was only 3% faster than `LPD=4`, so the scan is no longer
+  latency-starved — the next real step is a chunked (matrix-form) delta rule,
+  which is a different algorithm and a full correctness campaign;
+- re-run the attribution after any of the above: the ranking has changed and
+  MLP and the cross-card reduction are now the next two costs.
+
 ### Q8 prefill
 
-27B Q8 prefill (74.6 tok/s on the short real prompt) is much slower than BF16
-because the current large-T path dequantizes matrices to BF16 scratch before
-oneDNN. Profile:
+Q8 pp512 (743 tok/s) still trails BF16 (971) and llama.cpp's Q8 pp512 (818),
+because the large-T path dequantizes each matrix to BF16 scratch before
+oneDNN. That gap was hidden while the scan dominated; it is now the visible
+one. Profile:
 
 - dequantization traffic;
 - repeated dequantization of unchanged matrices across chunks;
@@ -234,9 +266,12 @@ Likely policy after measurement:
 
 ### Depth-sensitive attention
 
-Measure decode at 4K, 16K, 64K, 98K, and 262K where each model fits. Tune the
-bounded fused-attention slab and flash-decode variants from those results.
-Do not weaken deterministic behavior or allow post-seal growth.
+`tools/longctx.sh --decode-at` measures this now. The 27B BF16 two-card curve
+is above: decode 16.75 -> 11.33 tok/s and per-chunk prefill 922 -> 462 tok/s
+between 8K and 96K. Tune the bounded fused-attention slab
+(`ORACLE_FUSED_SLAB`) and the flash-decode variants (`ORACLE_GPU_FLASH_DECODE`)
+against that curve, and re-measure at 262K on the configurations that reach
+it. Do not weaken deterministic behavior or allow post-seal growth.
 
 ## Priority 1: feature extensions
 
@@ -255,14 +290,22 @@ Do not weaken deterministic behavior or allow post-seal growth.
 
 ## Priority 2: cleanup and release engineering
 
-- Replace deprecated FastAPI `@app.on_event("shutdown")` with a lifespan
-  handler.
+Done this pass:
+
+- FastAPI `@app.on_event("shutdown")` replaced with a lifespan handler.
+- Dead compatibility surfaces removed after confirming no local callers:
+  `serve/gguf_meta.py`, the `mmproj`/`mmproj_place` parameters and the
+  `oracle_mmproj_load`/`oracle_mmproj_free`/`oracle_forward_media` exports
+  (Qwen's tower is in the checkpoint and reaches the GPU through
+  `oracle_forward_vision`), and the unused private `moe_gemv_all_q8` kernel.
+  `oracle_open` lost two parameters, so the shared library and `serve/engine.py`
+  must be rebuilt together.
+
+Still open:
+
 - Decide whether to rename legacy `oracle_*` Prometheus metrics and
   `ORACLE_*` environment variables. Preserve aliases if external dashboards
   already consume them.
-- Remove unused compatibility surfaces after confirming no local callers:
-  `serve/gguf_meta.py`, inherited mmproj arguments, and the unused private
-  `moe_gemv_all_q8` kernel.
 - Add an installable Python package or launcher that checks oneAPI, shared
   library, FFmpeg, and model-cache prerequisites.
 - Add systemd/container examples, reverse-proxy/TLS guidance, log rotation,

@@ -48,6 +48,27 @@ eligible work to oneDNN/XMX. MoE prefill groups selected rows by expert;
 singleton experts share one batched kernel rather than rereading each expert
 matrix separately.
 
+### Gated DeltaNet scan
+
+Three of every four layers are linear-attention layers, so the recurrent scan
+runs three times as often as full attention and is the single largest prefill
+cost on this architecture. `gdn_scan_slm<LPD>` stages the whole `[dk, dv]`
+head state into SLM once per call and writes it back once, and gives each
+output column `LPD` cooperating lanes so the dependent fma chain is `dk/LPD`
+long instead of `dk`. The work-group is `LPD * dv` and `LPD` steps down on its
+own if a head geometry would exceed the device's work-group ceiling; a state
+too large for SLM falls back to `gdn_recurrent_global`, the device-memory
+reference the SLM path is checked against.
+
+Every reduction order in the scan is fixed by `(dk, dv, LPD)` and never by the
+token count, so a `T`-token call stays bitwise equal to `T` single-token
+calls. That is the property the split-final-token prefill relies on. `LPD > 1`
+sums each `j` range as interleaved partials joined by a fixed binary tree, so
+it is deterministic but not bit-identical to `LPD = 1`; it is refereed against
+the float64 oracle instead (`py/diff_gpu_oracle.py`). See
+[the cross-implementation comparison](comparison.md) for the tier sweep and
+the gates.
+
 The hybrid stack stores K/V only for every fourth full-attention layer.
 Gated DeltaNet layers retain convolution history and recurrent matrix state,
 whose size does not grow with context. MTP adds one full-attention draft

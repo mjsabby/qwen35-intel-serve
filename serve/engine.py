@@ -43,20 +43,16 @@ def open_error(err: str, max_seq: int) -> str:
 
 
 class Engine:
-    # Retained ABI values from the original serving surface. Qwen's vision
-    # tower is in the checkpoint and is always placed on device 0.
-    MMPROJ_DEVICE, MMPROJ_HOST, MMPROJ_LAZY, MMPROJ_CPU = 0, 1, 2, 3
-
     def __init__(self, model: str, gpus: int = 2, max_seq: int = 65536, chunk: int = 1024,
-                 q8: bool = False, flash_prefill: bool = True, mmproj_place: int = 1,
-                 verbose: bool = False, lib: str | None = None, mmproj: str | None = None,
+                 q8: bool = False, flash_prefill: bool = True,
+                 verbose: bool = False, lib: str | None = None,
                  prewarm: bool = True,
                  seal_allocations: bool | int = True):
         L = ctypes.CDLL(_find_lib(lib))
         L.oracle_open.restype = ctypes.c_void_p
-        # (model, gpus, max_seq, chunk, q8, flash_prefill, mmproj_place, verbose, mmproj)
+        # (model, gpus, max_seq, chunk, q8, flash_prefill, verbose)
         L.oracle_open.argtypes = ([ctypes.c_char_p, ctypes.c_int, ctypes.c_int64, ctypes.c_int64]
-                                  + [ctypes.c_int] * 4 + [ctypes.c_char_p])
+                                  + [ctypes.c_int] * 3)
         L.oracle_last_error.restype = ctypes.c_char_p
         L.oracle_close.argtypes = [ctypes.c_void_p]
         for name in ("oracle_vocab", "oracle_cache_len", "oracle_sliding_window"):
@@ -81,19 +77,9 @@ class Engine:
             ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_float)]
         L.oracle_max_vision_patches.restype = ctypes.c_int64
         L.oracle_max_vision_patches.argtypes = [ctypes.c_void_p]
-        L.oracle_forward_media.restype = ctypes.c_int64
-        L.oracle_forward_media.argtypes = [
-            ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int64,
-            ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int64),
-            ctypes.c_int, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int64),
-            ctypes.POINTER(ctypes.c_float)]
-        L.oracle_mmproj_load.argtypes = [ctypes.c_void_p]
-        L.oracle_mmproj_free.argtypes = [ctypes.c_void_p]
         self._L = L
-        self.mmproj_place = int(mmproj_place)
         self._h = L.oracle_open(model.encode(), gpus, max_seq, chunk, int(q8),
-                                int(flash_prefill), int(mmproj_place), int(verbose),
-                                mmproj.encode() if mmproj else None)
+                                int(flash_prefill), int(verbose))
         if not self._h:
             raise RuntimeError(open_error(L.oracle_last_error().decode(), max_seq))
         L.oracle_free_mem.restype = ctypes.c_int64

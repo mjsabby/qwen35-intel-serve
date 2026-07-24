@@ -1,0 +1,27 @@
+{
+  "id": "msg_f46d1929c845430ab66b894e",
+  "type": "message",
+  "role": "assistant",
+  "model": "Qwen/Qwen3.5-0.8B",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "The function returned the weather information for Paris. I should provide this information to the user in a clear format.",
+      "signature": ""
+    },
+    {
+      "type": "text",
+      "text": "The weather in Paris is currently 18 degrees Celsius and clear."
+    }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 380,
+    "output_tokens": 39,
+    "cache_read_input_tokens": 269,
+    "ttft_s": 0.0777,
+    "prefill_tok_s": 1428.17,
+    "decode_tok_s": 162.79
+  }
+}

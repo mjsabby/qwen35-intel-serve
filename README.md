@@ -217,9 +217,12 @@ Measured on 2× B70, oneDNN enabled, strict allocation sealing:
 
 | model/mode | prompt | prefill | decode | acceptance | free VRAM |
 |---|---:|---:|---:|---:|---:|
+| 27B BF16 plain | synthetic T=512 | 970.6 tok/s | 16.4 tok/s | — | 4.95 / 6.18 GiB |
+| 27B BF16 plain | synthetic T=2048 | 1064.0 tok/s | 17.4 tok/s | — | 4.95 / 6.18 GiB |
+| 27B Q8 plain | synthetic T=512 | 743.1 tok/s | 26.6 tok/s | — | 16.50 / 17.73 GiB |
+| 27B Q8 plain | synthetic T=2048 | 920.3 tok/s | 29.2 tok/s | — | 16.50 / 17.73 GiB |
 | 9B BF16, 1 GPU | synthetic T=128 | 717.2 tok/s | 30.2 tok/s | — | 13.45 GiB |
 | 27B Q8 plain, 1 GPU | real chat, T=18 | 31.4 tok/s | 17.5 tok/s | — | 2.77 GiB |
-| 27B BF16 plain | synthetic T=91 | 312.4 tok/s | 16.9 tok/s | — | 4.95 / 6.18 GiB |
 | 27B BF16 plain | real chat, T=32 | 187.2 tok/s | 17.0 tok/s | — | 4.95 / 6.18 GiB |
 | 27B BF16 MTP k=4 | same | 183.1 tok/s | 44.7 tok/s | 89.3% | 4.42 / 5.65 GiB |
 | 27B Q8 plain | real chat, T=23 | 74.6 tok/s | 28.5 tok/s | — | 16.50 / 17.73 GiB |
@@ -228,19 +231,30 @@ Measured on 2× B70, oneDNN enabled, strict allocation sealing:
 | 35B-A3B Q8 MTP k=4 | same | 213.1 tok/s | 73.0 tok/s | 75.0% | 12.69 / 13.87 GiB |
 
 These are batch-1 serving numbers, not isolated kernel timings. Prompt
-content and length affect both attention cost and MTP acceptance. Optional
-`--llama-pp` and `--llama-tg` values print ratios without discovering or
-inspecting another runtime. The CPU llama.cpp baseline already captured for
-27B is in [notes/llamacpp_setup.md](notes/llamacpp_setup.md). Against that
-length-matched T=91 baseline (70.52 prefill / 1.20 decode tok/s), the plain
-dual-B70 row above is 4.43× / 14.09× faster. That is explicitly a GPU-vs-CPU
-comparison; no unmeasured llama.cpp SYCL claim is implied.
+content and length affect both attention cost and MTP acceptance; the short
+real-chat rows are dominated by fixed per-request cost and are not comparable
+to the pp512/pp2048 rows. The MTP and 35B-A3B rows predate the Gated DeltaNet
+scan rewrite and understate current prefill.
+
+[docs/comparison.md](docs/comparison.md) is the head-to-head against the two
+other B70 Qwen engines on this box and against llama.cpp's recorded SYCL
+numbers, on identical token streams. Optional `--llama-pp`/`--llama-tg` values
+print ratios without discovering or inspecting another runtime; the CPU
+llama.cpp baseline is in [notes/llamacpp_setup.md](notes/llamacpp_setup.md).
+
+Long-context ingestion, depth curves, and retrieval are a separate harness:
+
+```bash
+./tools/longctx.sh --model Qwen/Qwen3.6-27B --gpus 2 --target 96000 \
+  --needles 4 --decode-at 8192,32768,65536
+```
 
 ## Correctness and internals
 
 - [GPU engine and memory model](docs/gpu.md)
 - [Serving protocols, tools, JSON, and media](docs/serving.md)
 - [Float64 CPU oracle](docs/oracle.md)
+- [B70 cross-implementation comparison](docs/comparison.md)
 - [Remaining work and next-session handoff](docs/remaining-work.md)
 - [Qwen architecture contract](ARCHITECTURE.md)
 - [Verification methodology and measured gates](VERIFICATION.md)
@@ -249,7 +263,15 @@ Run the local regression suite with:
 
 ```bash
 ctest --test-dir build --output-on-failure
-/home/muks/torch/bin/python tests/serve_tests.py
+/home/muks/torch/bin/python tests/serve_tests.py       # no GPU needed
+```
+
+The wire-level adapter gates need a card. They start and stop their own
+server, and write the recorded frames to `tests/fixtures/live`:
+
+```bash
+/home/muks/torch/bin/python tests/live_api_tests.py \
+  --spawn --model Qwen/Qwen3.5-0.8B --gpus 1
 ```
 
 The runtime is single-stream and batch 1 by design. Requests to one loaded

@@ -1,0 +1,31 @@
+{
+  "id": "msg_108668615006432ba6cf2a47",
+  "type": "message",
+  "role": "assistant",
+  "model": "Qwen/Qwen3.5-0.8B",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "The user is asking about the weather in Paris and wants me to call the `get_weather` function. They want me to respond ONLY with the tool call, no prose.\n\nI need to call the get_weather function with \"Paris\" as the city parameter.",
+      "signature": ""
+    },
+    {
+      "type": "tool_use",
+      "id": "call_c51a8e5fee554ce4b8229768",
+      "name": "get_weather",
+      "input": {
+        "city": "Paris"
+      }
+    }
+  ],
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 296,
+    "output_tokens": 80,
+    "cache_read_input_tokens": 1,
+    "ttft_s": 0.0625,
+    "prefill_tok_s": 4718.77,
+    "decode_tok_s": 171.12
+  }
+}

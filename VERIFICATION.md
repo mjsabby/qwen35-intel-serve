@@ -29,6 +29,20 @@ missing `generation_config.json` exposed an EOS-metadata gap during this
 test; stop IDs now also derive from Qwen's tokenizer configuration and are
 regression-tested alongside the list-valued 27B metadata.
 
+`tests/live_api_tests.py` extends that boundary to the Responses and
+Anthropic adapters over real HTTP/SSE and passes 65/65 on Qwen3.5-0.8B:
+streaming and non-streaming framing on both, event ordering and gap-free
+sequence numbering, deltas that reassemble to the terminal envelope's text,
+forced tool call plus tool-result replay and a second assistant turn,
+`previous_response_id` chaining and its 404, Anthropic `tool_use`/
+`tool_result`, `count_tokens` monotonicity, reasoning separation with no raw
+`<think>` leakage, guided JSON Schema, and a client disconnect mid-stream
+followed by a clean next request and a healthy server. It records the frames
+to `tests/fixtures/live`. The same 65 checks pass again with `--mtp`, so the
+guided-JSON and tool paths are gated under speculative decoding as well.
+`tests/serve_tests.py` (28 → 46 checks) drives both SSE framers over a canned
+delta sequence with no GPU, pinning the event grammar of each adapter.
+
 Multimodal comparisons use the checkpoint's Hugging Face processor as the
 input contract. On a synthetic video, the materialized prompt and grid
 expansion were exact; both paths selected token 760 (`The`), top-10 overlap
@@ -47,6 +61,44 @@ seal. Deepest-position sealed prewarms pass at 98,304 tokens for 27B BF16,
 81,920 with its MTP cache, 16,384 for one-card 27B Q8, and 262,144 for
 35B-A3B Q8 with and without MTP. Current measured serving results are
 maintained in the top-level [README](README.md).
+
+The seal earned its keep a second time. Deepest-position prewarm is not the
+worst case for the attention tiers: they size their score/probability
+surfaces from the query block times the context length and fit them exactly,
+so an *intermediate* depth still reallocates. A real chunked ingest — which
+`tools/longctx.sh` now performs — aborted a sealed run partway through, on the
+short-prefill-against-a-deep-cache shape that prefix reuse produces on every
+follow-up turn of a long conversation. `Backend::reserve_attn_scratch` now
+takes those surfaces to their bounded ceilings before sealing. With that in
+place, 27B BF16 on two cards ingests 96,000 real tokens in 146.8 s with the
+seal armed and recovers 4/4 planted needles from ~19K, ~38K, ~58K and ~77K;
+per-chunk prefill runs 922 → 462 tok/s and decode 16.75 → 11.33 tok/s between
+8K and 96K depth.
+
+### Gated DeltaNet scan tiers
+
+The recurrent scan was rewritten to keep the head state in SLM and to let
+`LPD` lanes cooperate per output column. Every reduction order in the kernel
+is fixed by `(dk, dv, LPD)` and never by the token count, so a `T`-token call
+stays bitwise equal to `T` single-token calls — the property the
+split-final-token prefill and MTP verification both rest on. Gates, on
+Qwen3.5-0.8B unless noted:
+
+| gate | result |
+|---|---|
+| `LPD=1` vs the device-memory reference, all-positions logits | **bitwise identical** |
+| `LPD=4` (default) rerun vs rerun | **bitwise identical** |
+| `LPD=4` one card vs two cards, 64 greedy tokens | 64/64 identical |
+| `LPD=4` vs reference, 64 greedy tokens | 63/64 (one near-tie flips) |
+| `LPD ∈ {0,1,2,4,8}` vs the f64 oracle | mean abs 0.021–0.022, argmax 19/20 for every tier; max abs *falls* from 0.318 (reference) to 0.206 (LPD=4) |
+| 27B BF16 two-card pp2048 | 450 → 1049 tok/s across the tier sweep |
+
+`LPD > 1` is deterministic but not bit-identical to the reference, the same
+contract `--flash-prefill` and the oneDNN tier already ship under.
+`ORACLE_GPU_GDN_LPD=1` keeps the reference bits and 1.63x of the speedup;
+`=0` pins the reference kernel itself. `py/diff_gpu_oracle.py` scores a GPU
+`.npy` dump against an oracle dump directly. Details and the full sweep are
+in [docs/comparison.md](docs/comparison.md).
 
 The oracle's correctness claim is: **it computes exactly the model function
 that transformers 5.13.0 defines for `qwen3_5` / `qwen3_5_moe`, at f64

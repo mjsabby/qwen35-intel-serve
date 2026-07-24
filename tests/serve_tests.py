@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import io
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -283,6 +284,111 @@ try:
           "Qwen timestamped per-frame video expansion")
 except Exception as exc:
     print(f"SKIP: cached-Qwen integration gates ({type(exc).__name__}: {exc})")
+
+
+# Streaming-adapter framing, driven with a canned delta sequence. This is the
+# GPU-free half of tests/live_api_tests.py: that suite proves the frames are
+# what a real client receives, this one pins the event grammar so a framing
+# regression fails without a card. The recorded wire fixtures it writes live in
+# tests/fixtures/live and are re-parsed below when present.
+from serve import anthropic_api, responses_api
+
+
+def drive(sse, deltas, done, finish="stop"):
+    """Run an SSE framer over one generation and return [(event, data)]."""
+    raw = []
+    raw += list(sse.start())
+    for d in deltas:
+        raw += list(sse.delta(dict(d)))
+    raw += list(sse.finish(finish))
+    raw += list(sse.end(done))
+    raw += list(sse.tail())
+    out = []
+    for frame in raw:
+        name = payload = None
+        for line in frame.splitlines():
+            if line.startswith("event: "):
+                name = line[7:].strip()
+            elif line.startswith("data: "):
+                payload = line[6:].strip()
+        if payload and payload != "[DONE]":
+            out.append((name, json.loads(payload)))
+    return out
+
+
+CALL = {"id": "call_abc123", "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
+DELTAS = [{"reasoning": "let me think"}, {"content": "It is "},
+          {"content": "sunny."}, {"tool_calls": [CALL]}]
+DONE = {"usage": {"prompt_tokens": 11, "completion_tokens": 7,
+                  "total_tokens": 18}}
+
+ev = drive(responses_api.SSE("resp_x", 1, "m", {}), DELTAS, DONE)
+names = [n for n, _ in ev]
+check(names[:2] == ["response.created", "response.in_progress"],
+      "Responses SSE opens created -> in_progress")
+check(names[-1] == "response.completed", "Responses SSE ends completed")
+check([d["sequence_number"] for _, d in ev] == list(range(1, len(ev) + 1)),
+      "Responses SSE sequence_number is 1..N")
+check("".join(d["delta"] for n, d in ev if n == "response.output_text.delta")
+      == "It is sunny.", "Responses SSE text deltas reassemble")
+check(names.index("response.reasoning_text.done")
+      < names.index("response.output_text.delta"),
+      "Responses SSE closes reasoning before opening text")
+fc = [d["item"] for n, d in ev
+      if n == "response.output_item.done" and d["item"]["type"] == "function_call"]
+check(len(fc) == 1 and fc[0]["call_id"] == "call_abc123"
+      and fc[0]["arguments"] == '{"city": "Paris"}',
+      "Responses SSE emits one complete function_call item")
+final = ev[-1][1]["response"]
+check([i["type"] for i in final["output"]]
+      == ["reasoning", "message", "function_call"],
+      "Responses SSE envelope carries every item in order")
+check(final["usage"]["total_tokens"] == 18, "Responses SSE envelope usage")
+
+ev = drive(responses_api.SSE("resp_y", 1, "m", {}), DELTAS[:3], DONE, "length")
+check(ev[-1][0] == "response.incomplete"
+      and ev[-1][1]["response"]["incomplete_details"]["reason"]
+      == "max_output_tokens",
+      "Responses SSE reports a truncated generation as incomplete")
+
+ev = drive(anthropic_api.SSE("msg_x", "m", 11), DELTAS, DONE)
+names = [n for n, _ in ev]
+check(names[0] == "message_start" and names[-1] == "message_stop",
+      "Anthropic SSE opens message_start and ends message_stop")
+check(names.count("message_delta") == 1, "Anthropic SSE has one message_delta")
+check(names.count("content_block_start") == names.count("content_block_stop")
+      == 3, "Anthropic SSE balances thinking/text/tool_use blocks")
+check([d["index"] for n, d in ev if n == "content_block_start"] == [0, 1, 2],
+      "Anthropic SSE block indices are 0..N-1 in open order")
+check("".join(d["delta"]["text"] for n, d in ev
+              if n == "content_block_delta"
+              and d["delta"]["type"] == "text_delta") == "It is sunny.",
+      "Anthropic SSE text deltas reassemble")
+sig = [i for i, (n, d) in enumerate(ev)
+       if n == "content_block_delta" and d["delta"]["type"] == "signature_delta"]
+check(len(sig) == 1, "Anthropic SSE signs the thinking block before closing it")
+md = next(d for n, d in ev if n == "message_delta")
+check(md["delta"]["stop_reason"] == "end_turn"
+      and md["usage"]["output_tokens"] == 7, "Anthropic SSE message_delta")
+err = [f for f in anthropic_api.SSE("msg_z", "m", 1).error("boom")]
+check(len(err) == 1 and '"type": "error"' in err[0],
+      "Anthropic SSE mid-stream failure is a typed error event")
+
+fixtures = ROOT / "tests" / "fixtures" / "live"
+if fixtures.is_dir():
+    recorded = sorted(p.name for p in fixtures.glob("*"))
+    ok = True
+    for path in fixtures.glob("*.json"):
+        try:
+            json.loads(path.read_text())
+        except Exception:
+            ok = False
+    for path in fixtures.glob("*.sse"):
+        if "event: " not in path.read_text():
+            ok = False
+    check(ok and len(recorded) >= 8,
+          f"recorded live wire fixtures parse ({len(recorded)} files)")
 
 
 print(f"{checks - failures}/{checks} serving checks passed")

@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 namespace oracle
 {
@@ -14,6 +16,82 @@ namespace
 {
 
 constexpr int64_t kB16 = 2;
+
+// Prefill/decode phase attribution by SUBTRACTION: `ORACLE_GPU_PROBE` names
+// phases to skip, and the cost of a phase is (full run) - (run without it).
+// Skipping leaves the phase's outputs stale, so probe runs produce garbage
+// logits by construction -- this is a measurement lever, never a serving mode.
+// Timing the phases in place instead would need a sync_all() per phase, which
+// serializes the two devices that the layer loop deliberately overlaps.
+struct Probe
+{
+    bool any = false;
+    bool gdn_scan = false;   // the recurrent Gated DeltaNet scan
+    bool gdn_conv = false;   // causal conv1d + silu ahead of the scan
+    bool gdn_mm = false;     // GDN input/output projections
+    bool attn_core = false;  // full-attention score/softmax/PV
+    bool attn_mm = false;    // Q/K/V/O projections of the full-attn layers
+    bool mlp = false;        // dense FFN (or MoE experts on a MoE checkpoint)
+    bool reduce = false;     // cross-card reduction + bf16 rounding
+};
+
+Probe parse_probe()
+{
+    Probe p;
+    const char *e = std::getenv("ORACLE_GPU_PROBE");
+    if (!e || !*e)
+    {
+        return p;
+    }
+    const std::string spec(e);
+    auto has = [&spec](const char *name) {
+        size_t at = 0;
+        const size_t n = std::strlen(name);
+        while ((at = spec.find(name, at)) != std::string::npos)
+        {
+            const bool left = at == 0 || spec[at - 1] == ',';
+            const bool right =
+                at + n == spec.size() || spec[at + n] == ',';
+            if (left && right)
+            {
+                return true;
+            }
+            at += n;
+        }
+        return false;
+    };
+    p.gdn_scan = has("skip_gdn_scan");
+    p.gdn_conv = has("skip_gdn_conv");
+    p.gdn_mm = has("skip_gdn_mm");
+    p.attn_core = has("skip_attn_core");
+    p.attn_mm = has("skip_attn_mm");
+    p.mlp = has("skip_mlp");
+    p.reduce = has("skip_reduce");
+    if (has("skip_gdn"))
+    {
+        p.gdn_scan = p.gdn_conv = p.gdn_mm = true;
+    }
+    if (has("skip_attn"))
+    {
+        p.attn_core = p.attn_mm = true;
+    }
+    p.any = p.gdn_scan || p.gdn_conv || p.gdn_mm || p.attn_core ||
+            p.attn_mm || p.mlp || p.reduce;
+    if (p.any)
+    {
+        std::fprintf(stderr,
+                     "[gpu] ORACLE_GPU_PROBE=%s active -- OUTPUT IS GARBAGE, "
+                     "timing only\n",
+                     spec.c_str());
+    }
+    return p;
+}
+
+const Probe &probe()
+{
+    static const Probe p = parse_probe();
+    return p;
+}
 
 int64_t div_exact(int64_t a, int64_t b, const char *what)
 {
@@ -949,6 +1027,10 @@ void GpuModel::set_cache_len(int64_t n)
 
 void GpuModel::reduce_round_to_tmp(int64_t elements)
 {
+    if (probe().reduce)
+    {
+        return;  // stale s.tmp: timing probe only
+    }
     if (g_ == 2)
     {
         be_.allreduce_pair_f32(scratch_[0].red_f32, scratch_[1].red_f32,
@@ -1440,93 +1522,117 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
                         T, H, static_cast<float>(cfg_.rms_norm_eps));
             if (!l.linear)
             {
-                if (T == 1)
+                if (!probe().attn_mm)
                 {
-                    mm_split(d, s.xn, l.q_gate[static_cast<size_t>(d)],
-                             s.q, NlD, s.gate, NlD, Buf{}, 0, T, H);
-                }
-                else
-                {
-                    mm(d, s.xn, l.q_gate[static_cast<size_t>(d)], 0,
-                       s.q, T, H, NlD);
-                    mm(d, s.xn, l.q_gate[static_cast<size_t>(d)], NlD,
-                       s.gate, T, H, NlD);
-                }
-                be_.rmsnorm(d, s.q, l.q_norm[static_cast<size_t>(d)], s.q,
-                            T * Nl, D, static_cast<float>(cfg_.rms_norm_eps));
-                be_.rope_qwen(d, s.q, T, static_cast<int>(Nl),
-                              static_cast<int>(D), cfg_.rotary_dim(),
-                              *chunk_rope[static_cast<size_t>(d)],
-                              rope_pos0[static_cast<size_t>(d)]);
-                // The inherited fast attention kernels consume already-scaled
-                // queries. Keep the scale after Q normalization and RoPE so
-                // the only extra materialization is this bf16 boundary.
-                be_.scale_bf16(
-                    d, s.q, s.q, T * NlD,
-                    1.0f / std::sqrt(static_cast<float>(D)));
+                    if (T == 1)
+                    {
+                        mm_split(d, s.xn, l.q_gate[static_cast<size_t>(d)],
+                                 s.q, NlD, s.gate, NlD, Buf{}, 0, T, H);
+                    }
+                    else
+                    {
+                        mm(d, s.xn, l.q_gate[static_cast<size_t>(d)], 0,
+                           s.q, T, H, NlD);
+                        mm(d, s.xn, l.q_gate[static_cast<size_t>(d)], NlD,
+                           s.gate, T, H, NlD);
+                    }
+                    be_.rmsnorm(d, s.q, l.q_norm[static_cast<size_t>(d)], s.q,
+                                T * Nl, D,
+                                static_cast<float>(cfg_.rms_norm_eps));
+                    be_.rope_qwen(d, s.q, T, static_cast<int>(Nl),
+                                  static_cast<int>(D), cfg_.rotary_dim(),
+                                  *chunk_rope[static_cast<size_t>(d)],
+                                  rope_pos0[static_cast<size_t>(d)]);
+                    // The inherited fast attention kernels consume already-
+                    // scaled queries. Keep the scale after Q normalization and
+                    // RoPE so the only extra materialization is this bf16
+                    // boundary.
+                    be_.scale_bf16(
+                        d, s.q, s.q, T * NlD,
+                        1.0f / std::sqrt(static_cast<float>(D)));
 
-                mm(d, s.xn, l.k[static_cast<size_t>(d)], 0, s.k,
-                   T, H, KlD);
-                be_.rmsnorm(d, s.k, l.k_norm[static_cast<size_t>(d)], s.k,
-                            T * Kl, D, static_cast<float>(cfg_.rms_norm_eps));
-                be_.rope_qwen(d, s.k, T, static_cast<int>(Kl),
-                              static_cast<int>(D), cfg_.rotary_dim(),
-                              *chunk_rope[static_cast<size_t>(d)],
-                              rope_pos0[static_cast<size_t>(d)]);
-                mm(d, s.xn, l.v[static_cast<size_t>(d)], 0, s.v,
-                   T, H, KlD);
-                be_.copy_d2d(
-                    s.k,
-                    view(l.k_cache[static_cast<size_t>(d)],
-                         cache_len_ * KlD * kB16),
-                    T * KlD * kB16);
-                be_.copy_d2d(
-                    s.v,
-                    view(l.v_cache[static_cast<size_t>(d)],
-                         cache_len_ * KlD * kB16),
-                    T * KlD * kB16);
-                be_.attention(d, s.q, l.k_cache[static_cast<size_t>(d)],
-                              l.v_cache[static_cast<size_t>(d)], s.attn,
-                              T, cache_len_, cache_len_ + T,
-                              static_cast<int>(Nl), static_cast<int>(Kl),
-                              static_cast<int>(D), 0, 0);
-                be_.sigmoid_mul(d, s.attn, s.gate, T, NlD, false);
-                mm(d, s.attn, l.o[static_cast<size_t>(d)], 0,
-                   s.red_f32, T, NlD, H, true);
+                    mm(d, s.xn, l.k[static_cast<size_t>(d)], 0, s.k,
+                       T, H, KlD);
+                    be_.rmsnorm(d, s.k, l.k_norm[static_cast<size_t>(d)], s.k,
+                                T * Kl, D,
+                                static_cast<float>(cfg_.rms_norm_eps));
+                    be_.rope_qwen(d, s.k, T, static_cast<int>(Kl),
+                                  static_cast<int>(D), cfg_.rotary_dim(),
+                                  *chunk_rope[static_cast<size_t>(d)],
+                                  rope_pos0[static_cast<size_t>(d)]);
+                    mm(d, s.xn, l.v[static_cast<size_t>(d)], 0, s.v,
+                       T, H, KlD);
+                    be_.copy_d2d(
+                        s.k,
+                        view(l.k_cache[static_cast<size_t>(d)],
+                             cache_len_ * KlD * kB16),
+                        T * KlD * kB16);
+                    be_.copy_d2d(
+                        s.v,
+                        view(l.v_cache[static_cast<size_t>(d)],
+                             cache_len_ * KlD * kB16),
+                        T * KlD * kB16);
+                }
+                if (!probe().attn_core)
+                {
+                    be_.attention(d, s.q, l.k_cache[static_cast<size_t>(d)],
+                                  l.v_cache[static_cast<size_t>(d)], s.attn,
+                                  T, cache_len_, cache_len_ + T,
+                                  static_cast<int>(Nl), static_cast<int>(Kl),
+                                  static_cast<int>(D), 0, 0);
+                }
+                if (!probe().attn_mm)
+                {
+                    be_.sigmoid_mul(d, s.attn, s.gate, T, NlD, false);
+                    mm(d, s.attn, l.o[static_cast<size_t>(d)], 0,
+                       s.red_f32, T, NlD, H, true);
+                }
             }
             else
             {
-                mm(d, s.xn, l.gdn_qkv[static_cast<size_t>(d)], 0,
-                   s.gdn_raw, T, H, Cl);
-                mm(d, s.xn, l.gdn_z[static_cast<size_t>(d)], 0,
-                   s.gdn_z, T, H, Vdl);
-                if (T == 1)
+                if (!probe().gdn_mm)
                 {
-                    mm_split(d, s.xn, l.gdn_ba[static_cast<size_t>(d)],
-                             s.gdn_beta, nvl, s.gdn_a, nvl, Buf{}, 0, T, H);
+                    mm(d, s.xn, l.gdn_qkv[static_cast<size_t>(d)], 0,
+                       s.gdn_raw, T, H, Cl);
+                    mm(d, s.xn, l.gdn_z[static_cast<size_t>(d)], 0,
+                       s.gdn_z, T, H, Vdl);
+                    if (T == 1)
+                    {
+                        mm_split(d, s.xn, l.gdn_ba[static_cast<size_t>(d)],
+                                 s.gdn_beta, nvl, s.gdn_a, nvl, Buf{}, 0, T, H);
+                    }
+                    else
+                    {
+                        mm(d, s.xn, l.gdn_ba[static_cast<size_t>(d)], 0,
+                           s.gdn_beta, T, H, nvl);
+                        mm(d, s.xn, l.gdn_ba[static_cast<size_t>(d)], nvl,
+                           s.gdn_a, T, H, nvl);
+                    }
                 }
-                else
+                if (!probe().gdn_conv)
                 {
-                    mm(d, s.xn, l.gdn_ba[static_cast<size_t>(d)], 0,
-                       s.gdn_beta, T, H, nvl);
-                    mm(d, s.xn, l.gdn_ba[static_cast<size_t>(d)], nvl,
-                       s.gdn_a, T, H, nvl);
+                    be_.gdn_conv_silu(
+                        d, s.gdn_raw, l.gdn_conv_w[static_cast<size_t>(d)],
+                        l.gdn_conv_state[static_cast<size_t>(d)], s.gdn_conv,
+                        T, Cl, cfg_.linear_conv_kernel_dim);
                 }
-                be_.gdn_conv_silu(
-                    d, s.gdn_raw, l.gdn_conv_w[static_cast<size_t>(d)],
-                    l.gdn_conv_state[static_cast<size_t>(d)], s.gdn_conv,
-                    T, Cl, cfg_.linear_conv_kernel_dim);
-                be_.gdn_recurrent(
-                    d, s.gdn_conv, s.gdn_z, s.gdn_beta, s.gdn_a,
-                    l.gdn_A_log[static_cast<size_t>(d)],
-                    l.gdn_dt_bias[static_cast<size_t>(d)],
-                    l.gdn_norm[static_cast<size_t>(d)],
-                    l.gdn_state[static_cast<size_t>(d)], s.gdn_out,
-                    T, static_cast<int>(nkl), static_cast<int>(nvl),
-                    static_cast<int>(dk), static_cast<int>(dv),
-                    static_cast<float>(cfg_.rms_norm_eps));
-                mm(d, s.gdn_out, l.gdn_out[static_cast<size_t>(d)], 0,
-                   s.red_f32, T, Vdl, H, true);
+                if (!probe().gdn_scan)
+                {
+                    be_.gdn_recurrent(
+                        d, s.gdn_conv, s.gdn_z, s.gdn_beta, s.gdn_a,
+                        l.gdn_A_log[static_cast<size_t>(d)],
+                        l.gdn_dt_bias[static_cast<size_t>(d)],
+                        l.gdn_norm[static_cast<size_t>(d)],
+                        l.gdn_state[static_cast<size_t>(d)], s.gdn_out,
+                        T, static_cast<int>(nkl), static_cast<int>(nvl),
+                        static_cast<int>(dk), static_cast<int>(dv),
+                        static_cast<float>(cfg_.rms_norm_eps));
+                }
+                if (!probe().gdn_mm)
+                {
+                    mm(d, s.gdn_out, l.gdn_out[static_cast<size_t>(d)], 0,
+                       s.red_f32, T, Vdl, H, true);
+                }
             }
         }
 
@@ -1540,12 +1646,19 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
         }
         if (cfg_.is_moe)
         {
-            moe_block(l, T);
-            for (int d = 0; d < g_; ++d)
+            if (!probe().mlp)
             {
-                Scratch &s = scratch_[static_cast<size_t>(d)];
-                be_.add_bf16(d, s.h, s.tmp, s.h, T * H);
+                moe_block(l, T);
+                for (int d = 0; d < g_; ++d)
+                {
+                    Scratch &s = scratch_[static_cast<size_t>(d)];
+                    be_.add_bf16(d, s.h, s.tmp, s.h, T * H);
+                }
             }
+            continue;
+        }
+        if (probe().mlp)
+        {
             continue;
         }
         for (int d = 0; d < g_; ++d)
@@ -2386,6 +2499,19 @@ void GpuModel::prewarm_scratch()
         {
             be_.reserve_q8_activations(d, elements);
         }
+    }
+
+    // Depth-dependent attention scratch. The two forwards below execute only
+    // the widest chunk at max depth and one token at max depth; the attention
+    // tiers size their score/probability surfaces from the query block TIMES
+    // the context length and fit them exactly, so an intermediate depth still
+    // reallocates. That is a real serving shape -- a short prefill against a
+    // deep cache is what prefix reuse produces on every follow-up turn of a
+    // long conversation -- and it aborted a sealed 96K ingest before this
+    // reservation existed. The backend owns the per-tier sizing.
+    for (int d = 0; d < g_; ++d)
+    {
+        be_.reserve_attn_scratch(d, chunk_, cfg_.num_heads / g_, max_seq_);
     }
 
     reset_cache();

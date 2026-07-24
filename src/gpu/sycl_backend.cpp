@@ -43,6 +43,13 @@ namespace
 using bf16 = sycl::ext::oneapi::bfloat16;
 constexpr int kWG = 256; // work-group size (8 subgroups of 32)
 constexpr int kSG = 32;  // subgroup size used for dot reductions
+
+// Gated DeltaNet SLM scan limits. The B70 reports 128 KiB of local memory per
+// Xe core and a 1024-thread work-group ceiling; the state cap is set below the
+// full 128 KiB so the scan's small buffers (q/k/out rows plus the reduction
+// scratch) still fit alongside a 128x128 f32 head state.
+constexpr int64_t kGdnSlmBytes = 96 * 1024;
+constexpr int64_t kGdnMaxWg = 1024;
 // Attention scores: max_keys f32 per work-group. Above this many they no longer
 // fit the 128KB SLM (32760 leaves room for red[]), so they move to a global-mem
 // scratch. That scratch is T*n*max_keys f32 — fine for a decode step, capped so
@@ -1041,6 +1048,17 @@ class SyclBackend final : public Backend
         }
 
         expf_nofma_ = std::getenv("ORACLE_GPU_EXPF_NOFMA") != nullptr;
+        // GDN scan tier: 0 pins the device-memory reference kernel (the A/B
+        // gate LPD=1 is checked against), 1|2|4|8 select the SLM scan's lanes
+        // per output column.
+        if (const char *lpd = std::getenv("ORACLE_GPU_GDN_LPD"))
+        {
+            const int v = std::atoi(lpd);
+            if (v == 0 || v == 1 || v == 2 || v == 4 || v == 8)
+            {
+                gdn_lpd_ = v;
+            }
+        }
 #if ORACLE_GPU_DNNL
         dnnl_on_ = std::getenv("ORACLE_GPU_NO_DNNL") == nullptr;
         dnnl_attn_off_ = std::getenv("ORACLE_GPU_NO_DNNL_ATTN") != nullptr;
@@ -5342,12 +5360,306 @@ kernel void flash_partial(
         }
     }
 
+    // Recurrent Gated DeltaNet scan with the head state staged in SLM.
+    //
+    // gdn_recurrent_global() below is the reference shape: the [dk, dv] state
+    // lives in device memory, one work-group owns one value head, and one lane
+    // owns one output column. On a 27B at W=2 that is 24 work-groups of 128
+    // useful lanes for 20 Xe cores, and each token walks the whole state twice
+    // as a dependent fma chain against L2. Prefill attribution
+    // (ORACLE_GPU_PROBE=skip_gdn_scan) put that scan at 81% of BF16 pp2048.
+    //
+    // This variant fixes both halves of that:
+    //   * the head's state is copied into SLM once per call and written back
+    //     once, so the per-token traffic never leaves the Xe core;
+    //   * LPD lanes cooperate on each output column, so the dependent chain is
+    //     dk/LPD long instead of dk and the work-group carries LPD times more
+    //     active lanes (work-group size is LPD * dv).
+    //
+    // Determinism: every reduction order is fixed by (dk, dv, LPD) alone --
+    // never by T, by the token, by the device count, or by the launch -- so a
+    // T-token call stays bitwise equal to T single-token calls. That equality
+    // is what lets the engine split a prompt's final token onto the decode
+    // path. LPD == 1 reproduces the reference order exactly (the norm trees are
+    // unaffected for any LPD: with WG >= dk, dv every lane holds at most one
+    // term and the extra lanes contribute exact zeros). LPD > 1 sums each
+    // j-range as LPD interleaved partials joined by a fixed binary tree, which
+    // is a different but equally fixed order, refereed against the f64 oracle
+    // rather than against the previous build's bits.
+    template <int LPD>
+    void gdn_scan_slm(int dev, const bf16 *QKV, const bf16 *Z, const bf16 *B,
+                      const bf16 *A, const float *AL, const float *DT,
+                      const float *NW, float *State, bf16 *Out, int64_t T,
+                      int nkh, int nvh, int dk, int dv, float eps)
+    {
+        const int64_t kd_all = static_cast<int64_t>(nkh) * dk;
+        const int64_t vd_all = static_cast<int64_t>(nvh) * dv;
+        const int repeat = nvh / nkh;
+        const int wg = LPD * dv;
+        const int64_t cells = static_cast<int64_t>(dk) * dv;
+        qs_[dev].submit([&](sycl::handler &h) {
+            sycl::local_accessor<float, 1> qbuf(dk, h);
+            sycl::local_accessor<float, 1> kbuf(dk, h);
+            sycl::local_accessor<float, 1> obuf(dv, h);
+            sycl::local_accessor<float, 1> red(wg, h);
+            sycl::local_accessor<float, 1> st_slm(cells, h);
+            h.parallel_for(
+                sycl::nd_range<1>(static_cast<int64_t>(nvh) * wg, wg),
+                [=](sycl::nd_item<1> it) {
+                    const int vh = static_cast<int>(it.get_group(0));
+                    const int tid = static_cast<int>(it.get_local_id(0));
+                    const int kh = vh / repeat;
+                    const int dg = tid / LPD;   // output column this lane serves
+                    const int sub = tid % LPD;  // partial index within the column
+                    float *st = State + static_cast<int64_t>(vh) * cells;
+                    const float qscale =
+                        1.0f / sycl::sqrt(static_cast<float>(dk));
+
+                    for (int64_t i = tid; i < cells; i += wg)
+                    {
+                        st_slm[i] = st[i];
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+
+                    for (int64_t t = 0; t < T; ++t)
+                    {
+                        const bf16 *row = QKV + t * (2 * kd_all + vd_all);
+                        float sq = 0.0f;
+                        for (int d = tid; d < dk; d += wg)
+                        {
+                            const float q = static_cast<float>(row[kh * dk + d]);
+                            qbuf[d] = q;
+                            sq += static_cast<float>(bf16(q * q));
+                        }
+                        red[tid] = sq;
+                        it.barrier(sycl::access::fence_space::local_space);
+                        for (int off = wg / 2; off > 0; off >>= 1)
+                        {
+                            if (tid < off)
+                            {
+                                red[tid] += red[tid + off];
+                            }
+                            it.barrier(sycl::access::fence_space::local_space);
+                        }
+                        const bf16 qsum(red[0]);
+                        const bf16 qeps(static_cast<float>(qsum) + 1.0e-6f);
+                        const bf16 qrn(
+                            1.0f / sycl::sqrt(static_cast<float>(qeps)));
+                        for (int d = tid; d < dk; d += wg)
+                        {
+                            qbuf[d] =
+                                static_cast<float>(
+                                    bf16(qbuf[d] * static_cast<float>(qrn))) *
+                                qscale;
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+
+                        float sk = 0.0f;
+                        for (int d = tid; d < dk; d += wg)
+                        {
+                            const float k =
+                                static_cast<float>(row[kd_all + kh * dk + d]);
+                            kbuf[d] = k;
+                            sk += static_cast<float>(bf16(k * k));
+                        }
+                        red[tid] = sk;
+                        it.barrier(sycl::access::fence_space::local_space);
+                        for (int off = wg / 2; off > 0; off >>= 1)
+                        {
+                            if (tid < off)
+                            {
+                                red[tid] += red[tid + off];
+                            }
+                            it.barrier(sycl::access::fence_space::local_space);
+                        }
+                        const bf16 ksum(red[0]);
+                        const bf16 keps(static_cast<float>(ksum) + 1.0e-6f);
+                        const bf16 krn(
+                            1.0f / sycl::sqrt(static_cast<float>(keps)));
+                        for (int d = tid; d < dk; d += wg)
+                        {
+                            kbuf[d] = static_cast<float>(
+                                bf16(kbuf[d] * static_cast<float>(krn)));
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+
+                        const float bv = static_cast<float>(
+                            B[t * static_cast<int64_t>(nvh) + vh]);
+                        const float beta = static_cast<float>(
+                            bf16(1.0f / (1.0f + sycl::exp(-bv))));
+                        const float av =
+                            static_cast<float>(
+                                A[t * static_cast<int64_t>(nvh) + vh]) +
+                            DT[vh];
+                        const float softplus =
+                            av > 20.0f ? av : sycl::log(1.0f + sycl::exp(av));
+                        const float decay =
+                            sycl::exp(-sycl::exp(AL[vh]) * softplus);
+
+                        // pass 1: decay the state and predict the current value
+                        float pp = 0.0f;
+                        for (int j = sub; j < dk; j += LPD)
+                        {
+                            float &s = st_slm[static_cast<int64_t>(j) * dv + dg];
+                            s *= decay;
+                            pp = sycl::fma(kbuf[j], s, pp);
+                        }
+                        red[tid] = pp;
+                        it.barrier(sycl::access::fence_space::local_space);
+                        for (int off = LPD / 2; off > 0; off >>= 1)
+                        {
+                            if (sub < off)
+                            {
+                                red[tid] += red[tid + off];
+                            }
+                            it.barrier(sycl::access::fence_space::local_space);
+                        }
+                        const float pred = red[dg * LPD];
+                        const float vv = static_cast<float>(
+                            row[2 * kd_all + static_cast<int64_t>(vh) * dv + dg]);
+                        const float delta = (vv - pred) * beta;
+                        it.barrier(sycl::access::fence_space::local_space);
+
+                        // pass 2: absorb the correction and read the output out
+                        float op = 0.0f;
+                        for (int j = sub; j < dk; j += LPD)
+                        {
+                            float &s = st_slm[static_cast<int64_t>(j) * dv + dg];
+                            s = sycl::fma(kbuf[j], delta, s);
+                            op = sycl::fma(qbuf[j], s, op);
+                        }
+                        red[tid] = op;
+                        it.barrier(sycl::access::fence_space::local_space);
+                        for (int off = LPD / 2; off > 0; off >>= 1)
+                        {
+                            if (sub < off)
+                            {
+                                red[tid] += red[tid + off];
+                            }
+                            it.barrier(sycl::access::fence_space::local_space);
+                        }
+                        if (sub == 0)
+                        {
+                            obuf[dg] = static_cast<float>(bf16(red[dg * LPD]));
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+
+                        float so = 0.0f;
+                        for (int d = tid; d < dv; d += wg)
+                        {
+                            so = sycl::fma(obuf[d], obuf[d], so);
+                        }
+                        red[tid] = so;
+                        it.barrier(sycl::access::fence_space::local_space);
+                        for (int off = wg / 2; off > 0; off >>= 1)
+                        {
+                            if (tid < off)
+                            {
+                                red[tid] += red[tid + off];
+                            }
+                            it.barrier(sycl::access::fence_space::local_space);
+                        }
+                        const float rn =
+                            1.0f / sycl::sqrt(red[0] / static_cast<float>(dv) +
+                                              eps);
+                        for (int d = tid; d < dv; d += wg)
+                        {
+                            const int64_t oi =
+                                (t * static_cast<int64_t>(nvh) + vh) * dv + d;
+                            const float zv = static_cast<float>(Z[oi]);
+                            const float zg = zv / (1.0f + sycl::exp(-zv));
+                            const bf16 xh(obuf[d] * rn);
+                            const bf16 weighted(static_cast<float>(xh) * NW[d]);
+                            Out[oi] =
+                                bf16(static_cast<float>(weighted) * zg);
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+                    }
+
+                    for (int64_t i = tid; i < cells; i += wg)
+                    {
+                        st[i] = st_slm[i];
+                    }
+                });
+        });
+    }
+
     void gdn_recurrent(int dev, const Buf &qkv_bf16, const Buf &z_bf16,
                        const Buf &beta_bf16, const Buf &a_bf16,
                        const Buf &A_log_f32, const Buf &dt_bias_f32,
                        const Buf &norm_f32, const Buf &state_f32,
                        const Buf &out_bf16, int64_t T, int nkh, int nvh,
                        int dk, int dv, float eps) override
+    {
+        if (nvh < 1 || nkh < 1 || nvh % nkh || dk < 1 || dv < 1)
+        {
+            throw std::runtime_error("gdn_recurrent: invalid head geometry");
+        }
+        // The SLM tier needs the whole head state resident, a power-of-two
+        // work-group of LPD * dv the device can launch, and the "every lane
+        // holds at most one term" property the norm trees rely on to stay
+        // equivalent to the reference (extra lanes contribute exact zeros).
+        // A head geometry too wide for the requested LPD steps LPD down rather
+        // than falling off to the device-memory kernel, so a narrower model
+        // loses cooperation but keeps the SLM-resident state.
+        int lpd = gdn_lpd_;
+        while (lpd > 1 && static_cast<int64_t>(lpd) * dv > kGdnMaxWg)
+        {
+            lpd /= 2;
+        }
+        const bool pow2 = (dv & (dv - 1)) == 0 && (dk & (dk - 1)) == 0;
+        const bool fits =
+            gdn_lpd_ >= 1 && pow2 &&
+            static_cast<int64_t>(dk) * dv * 4 <= kGdnSlmBytes &&
+            static_cast<int64_t>(lpd) * dv <= kGdnMaxWg &&
+            static_cast<int64_t>(lpd) * dv >= dk;
+        if (fits)
+        {
+            const bf16 *QKV = as_bf16(qkv_bf16);
+            const bf16 *Z = as_bf16(z_bf16);
+            const bf16 *Bb = as_bf16(beta_bf16);
+            const bf16 *Ab = as_bf16(a_bf16);
+            const float *AL = as_f32(A_log_f32);
+            const float *DT = as_f32(dt_bias_f32);
+            const float *NW = as_f32(norm_f32);
+            float *St = as_f32m(state_f32);
+            bf16 *Ou = as_bf16m(out_bf16);
+            switch (lpd)
+            {
+            case 1:
+                gdn_scan_slm<1>(dev, QKV, Z, Bb, Ab, AL, DT, NW, St, Ou, T,
+                                nkh, nvh, dk, dv, eps);
+                return;
+            case 2:
+                gdn_scan_slm<2>(dev, QKV, Z, Bb, Ab, AL, DT, NW, St, Ou, T,
+                                nkh, nvh, dk, dv, eps);
+                return;
+            case 4:
+                gdn_scan_slm<4>(dev, QKV, Z, Bb, Ab, AL, DT, NW, St, Ou, T,
+                                nkh, nvh, dk, dv, eps);
+                return;
+            case 8:
+                gdn_scan_slm<8>(dev, QKV, Z, Bb, Ab, AL, DT, NW, St, Ou, T,
+                                nkh, nvh, dk, dv, eps);
+                return;
+            default:
+                break;
+            }
+        }
+        gdn_recurrent_global(dev, qkv_bf16, z_bf16, beta_bf16, a_bf16,
+                             A_log_f32, dt_bias_f32, norm_f32, state_f32,
+                             out_bf16, T, nkh, nvh, dk, dv, eps);
+    }
+
+    // Reference scan: state in device memory, one lane per output column, one
+    // work-group per value head. Kept for head geometries whose state does not
+    // fit SLM and as the shape the SLM tier is checked against.
+    void gdn_recurrent_global(int dev, const Buf &qkv_bf16, const Buf &z_bf16,
+                              const Buf &beta_bf16, const Buf &a_bf16,
+                              const Buf &A_log_f32, const Buf &dt_bias_f32,
+                              const Buf &norm_f32, const Buf &state_f32,
+                              const Buf &out_bf16, int64_t T, int nkh, int nvh,
+                              int dk, int dv, float eps)
     {
         if (nvh < 1 || nkh < 1 || nvh % nkh || dk < 1 || dv < 1)
         {
@@ -5853,6 +6165,35 @@ kernel void flash_partial(
         }
         ensure_q8_scratch(q8_xq_, dev, elements);
         ensure_q8_scratch(q8_xd_, dev, elements / 16);
+    }
+
+    void reserve_attn_scratch(int dev, int64_t chunk, int64_t heads,
+                              int64_t max_seq) override
+    {
+        if (chunk < 1 || heads < 1 || max_seq < 1)
+        {
+            return;
+        }
+        // gemm_attention (the oneDNN/DPAS prefill tier) blocks the queries so
+        // scores stay under gemm_cap_, then sizes the block from the depth --
+        // so every new depth is a slightly different exact-fit request. Take
+        // both buffers straight to the cap once.
+        const int64_t sc = std::min(chunk * max_seq * 4, gemm_cap_);
+        if (gsc_.size() < devs_.size())
+        {
+            gsc_.resize(devs_.size());
+            gpr_.resize(devs_.size());
+        }
+        ensure_bytes(dev, gsc_[static_cast<size_t>(dev)], sc);
+        ensure_bytes(dev, gpr_[static_cast<size_t>(dev)], sc / 2);
+        // The SLM-cap attention path's own gmem scores. Only reachable past
+        // kScoreSlmCap, and it hands off to the streaming flash tier above
+        // kScoreGmemLimit, so that limit is the bound.
+        if (max_seq > kScoreSlmCap)
+        {
+            ensure_scores(dev, std::min(chunk * heads * max_seq,
+                                        kScoreGmemLimit / 4));
+        }
     }
 
     // pow2-grow a per-device scratch (same pattern as ensure_flash_part).
@@ -6366,179 +6707,6 @@ kernel void flash_partial(
                                       Y[k * O + o] = acc;
                                   }
                               });
-    }
-
-    void moe_gemv_all_q8(
-        int dev, const Buf &x_bf16, const QW &w, const Buf &sel,
-        int64_t T, int K, int64_t e_lo, int64_t Es,
-        int64_t stride_e, int64_t off_e, bool slot_input,
-        const Buf &y_f32, int64_t D, int64_t O)
-    {
-        const int8_t *QS = static_cast<const int8_t *>(w.qs.p);
-        const sycl::half *DS =
-            static_cast<const sycl::half *>(w.d.p);
-        const char *Sel = static_cast<const char *>(sel.p);
-        float *Y = as_f32m(y_f32);
-        const int64_t slots = T * K;
-        const int64_t outs = slots * O;
-        const int64_t per_wg = kWG / kSG;
-        const int64_t wgs = (outs + per_wg - 1) / per_wg;
-
-        if (mmvq_)
-        {
-            quant_x_q8(dev, x_bf16, slot_input ? slots : T, D);
-            const int8_t *XQ = static_cast<const int8_t *>(
-                q8_xq_[static_cast<size_t>(dev)].p);
-            const sycl::half *XD = static_cast<const sycl::half *>(
-                q8_xd_[static_cast<size_t>(dev)].p);
-            const int64_t nb32 = D / 32;
-            qs_[dev].parallel_for(
-                sycl::nd_range<1>(wgs * kWG, kWG),
-                [=](sycl::nd_item<1> it)
-                    [[sycl::reqd_sub_group_size(kSG)]] {
-                    auto sg = it.get_sub_group();
-                    const int64_t oi =
-                        it.get_group(0) * per_wg +
-                        sg.get_group_id()[0];
-                    if (oi >= outs)
-                    {
-                        return;
-                    }
-                    const int64_t slot = oi / O;
-                    const int64_t o = oi % O;
-                    const int64_t t = slot / K;
-                    const int k = static_cast<int>(slot % K);
-                    const char *record =
-                        Sel + t * static_cast<int64_t>(K) * 16;
-                    const int32_t *idx =
-                        reinterpret_cast<const int32_t *>(
-                            record + static_cast<int64_t>(K) * 8);
-                    const int64_t el =
-                        static_cast<int64_t>(idx[k]) - e_lo;
-                    if (el < 0 || el >= Es)
-                    {
-                        if (sg.get_local_id()[0] == 0)
-                        {
-                            Y[slot * O + o] = 0.0f;
-                        }
-                        return;
-                    }
-                    const int64_t xrow = slot_input ? slot : t;
-                    const int64_t wrow =
-                        el * stride_e + off_e + o * D;
-                    const int32_t *wr =
-                        reinterpret_cast<const int32_t *>(QS + wrow);
-                    const sycl::half *wd = DS + wrow / 32;
-                    const int32_t *xr =
-                        reinterpret_cast<const int32_t *>(
-                            XQ + xrow * D);
-                    const sycl::half *xd = XD + xrow * nb32;
-                    float acc = 0.0f;
-                    for (int64_t b = sg.get_local_id()[0]; b < nb32;
-                         b += kSG)
-                    {
-                        const int32_t *wv = wr + b * 8;
-                        const int32_t *xv = xr + b * 8;
-                        int sumi = 0;
-#pragma unroll
-                        for (int i = 0; i < 8; ++i)
-                        {
-                            const int32_t a = wv[i], c = xv[i];
-                            sumi += static_cast<int8_t>(a & 0xff) *
-                                    static_cast<int8_t>(c & 0xff);
-                            sumi +=
-                                static_cast<int8_t>((a >> 8) & 0xff) *
-                                static_cast<int8_t>((c >> 8) & 0xff);
-                            sumi +=
-                                static_cast<int8_t>((a >> 16) & 0xff) *
-                                static_cast<int8_t>((c >> 16) & 0xff);
-                            sumi +=
-                                static_cast<int8_t>((a >> 24) & 0xff) *
-                                static_cast<int8_t>((c >> 24) & 0xff);
-                        }
-                        acc = sycl::fma(
-                            static_cast<float>(wd[b]) *
-                                static_cast<float>(xd[b]),
-                            static_cast<float>(sumi), acc);
-                    }
-                    acc = sg_sum(sg, acc);
-                    if (sg.get_local_id()[0] == 0)
-                    {
-                        Y[slot * O + o] = acc;
-                    }
-                });
-            return;
-        }
-
-        const bf16 *X = as_bf16(x_bf16);
-        qs_[dev].parallel_for(
-            sycl::nd_range<1>(wgs * kWG, kWG),
-            [=](sycl::nd_item<1> it)
-                [[sycl::reqd_sub_group_size(kSG)]] {
-                auto sg = it.get_sub_group();
-                const int64_t oi =
-                    it.get_group(0) * per_wg +
-                    sg.get_group_id()[0];
-                if (oi >= outs)
-                {
-                    return;
-                }
-                const int64_t slot = oi / O;
-                const int64_t o = oi % O;
-                const int64_t t = slot / K;
-                const int k = static_cast<int>(slot % K);
-                const char *record =
-                    Sel + t * static_cast<int64_t>(K) * 16;
-                const int32_t *idx =
-                    reinterpret_cast<const int32_t *>(
-                        record + static_cast<int64_t>(K) * 8);
-                const int64_t el =
-                    static_cast<int64_t>(idx[k]) - e_lo;
-                if (el < 0 || el >= Es)
-                {
-                    if (sg.get_local_id()[0] == 0)
-                    {
-                        Y[slot * O + o] = 0.0f;
-                    }
-                    return;
-                }
-                const int64_t xrow = slot_input ? slot : t;
-                const bf16 *xr = X + xrow * D;
-                const int64_t wrow =
-                    el * stride_e + off_e + o * D;
-                const int8_t *wr = QS + wrow;
-                const sycl::half *dr = DS + wrow / 32;
-                float acc = 0.0f;
-                for (int64_t d = sg.get_local_id()[0] * 4; d < D;
-                     d += kSG * 4)
-                {
-                    const int32_t wv =
-                        *reinterpret_cast<const int32_t *>(wr + d);
-                    const float ds =
-                        static_cast<float>(dr[d >> 5]);
-                    acc = sycl::fma(
-                        ds * static_cast<float>(
-                                 static_cast<int8_t>(wv & 0xff)),
-                        static_cast<float>(xr[d]), acc);
-                    acc = sycl::fma(
-                        ds * static_cast<float>(
-                                 static_cast<int8_t>((wv >> 8) & 0xff)),
-                        static_cast<float>(xr[d + 1]), acc);
-                    acc = sycl::fma(
-                        ds * static_cast<float>(
-                                 static_cast<int8_t>((wv >> 16) & 0xff)),
-                        static_cast<float>(xr[d + 2]), acc);
-                    acc = sycl::fma(
-                        ds * static_cast<float>(
-                                 static_cast<int8_t>((wv >> 24) & 0xff)),
-                        static_cast<float>(xr[d + 3]), acc);
-                }
-                acc = sg_sum(sg, acc);
-                if (sg.get_local_id()[0] == 0)
-                {
-                    Y[slot * O + o] = acc;
-                }
-            });
     }
 
     void head_q8(int dev, const Buf &h, const QW &table, const Buf &logits, int64_t T, int64_t D, int64_t Vs,
@@ -7939,6 +8107,7 @@ kernel void flash_partial(
     std::vector<Buf> q8_xq_, q8_xd_; // per-dev activation quants (MMVQ): i8 [T,D], f16 [T,D/32]
     bool mmvq_ = false;              // q8 decode-GEMV variant B (int8 dp4a)
     int flash_decode_ = 0;           // 0 off, 1 online split-K, 2 two-pass (within-band)
+    int gdn_lpd_ = 4;                // GDN scan lanes per output column (1|2|4|8)
     std::vector<Buf> top2_;
     // Fused XMX flash attention (k=v global prefill): K'/V'^T key-slab
     // (bounded, ORACLE_FUSED_SLAB keys) + per-row (O, m, l) running state

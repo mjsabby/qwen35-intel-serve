@@ -1,0 +1,23 @@
+{
+  "id": "msg_4969ee2a85ad402b8ebc988d",
+  "type": "message",
+  "role": "assistant",
+  "model": "Qwen/Qwen3.5-0.8B",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "Thinking Process:\n\n1.  **Analyze the Request:** The user is asking for the result of the addition of two numbers: 17 and 25. The instruction is \"Think step by step, then answer:\".\n\n2.  **Perform the Calculation:**\n    *   Number 1: 17\n    *   Number 2: 25\n    *   Calculation: 17 + 25\n    *   Step 1: Add the ones place: 7 + 5 = 12. Write down 2, carry over 1.\n    *   Step 2: Add the tens place: 1 + 2 + 1 (carry) = 4.\n    *   Result: 42.\n\n3.  **Formulate the Output:**\n    *   State the calculation clearly.\n    *   Provide the final answer.\n\n4.  **Review Constraints:** The user asked to \"Think step by step\". I need to show the reasoning in the response, then provide the answer.\n\n5.  **Drafting the Response:**\n    *   Step 1: Add the ones digits (7 + 5 = 12).",
+      "signature": ""
+    }
+  ],
+  "stop_reason": "max_tokens",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 28,
+    "output_tokens": 256,
+    "cache_read_input_tokens": 1,
+    "ttft_s": 0.0142,
+    "prefill_tok_s": 1904.63,
+    "decode_tok_s": 193.35
+  }
+}
