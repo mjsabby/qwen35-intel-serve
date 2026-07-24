@@ -1,176 +1,257 @@
-# qwen35-f64-oracle
+# qwen-intel-serve
 
-A self-contained C++ float64 CPU reference implementation ("oracle") of the
-**Qwen3.5 / Qwen3.6 family** (`model_type: qwen3_5` / `qwen3_5_moe`, text
-path), for refereeing other implementations by logit diffing — GPU ports,
-faster CPU kernels, quantized runtimes.
+A batch-1, low-latency Qwen3.5/Qwen3.6 inference and serving stack for
+**one or two Intel Arc Pro B70 GPUs**. The C++ engine loads Hugging Face
+safetensors directly, runs the hybrid full-attention/Gated DeltaNet text
+backbone in BF16 or Q8_0, tensor-parallels it across two cards, and executes
+the checkpoint's vision tower and MTP draft layer. A Python frontend adds
+chat templating, sampling, streaming, constrained JSON, tool calls, image and
+video input, and OpenAI/Anthropic-compatible HTTP APIs.
 
-Verified checkpoints: **Qwen3.5-0.8B** (dense, tied head), **Qwen3.6-27B**
-(dense, untied), **Qwen3.6-35B-A3B** (MoE: 256 experts, top-8, shared expert).
-Feature coverage: the hybrid 3:1 linear/full layer stack, **gated DeltaNet
-linear attention** (causal conv4 + silu, l2-normed q/k, chunked delta rule,
-per-head gated RMSNorm), full attention with per-head **sigmoid output gate**,
-partial (0.25) interleaved-M-RoPE, zero-centered `(1+w)` RMSNorms, MoE routing
-with sigmoid-gated shared expert, and the in-checkpoint **MTP ("NextN") draft
-head** (`--mtp`, llama.cpp draft-mtp semantics — transformers ships none).
-Preprocessing (tokenizer) stays in canonical HF tooling; the oracle consumes
-token ids.
+The repository also retains the original deterministic float64 CPU oracle.
+It is the correctness reference used to referee the production kernels, not
+the serving path.
 
-- **Pure IEEE f64 end to end.** BF16/F32 checkpoint weights are converted
-  exactly (both ⊂ f64); every intermediate — norms, RoPE tables, attention
-  softmax, the DeltaNet scan, activations — is computed in f64.
-- **Bitwise deterministic, AVX-512-accelerated, libm-free.** The binary
-  imports no math-library functions (`nm -D` shows none):
-  `exp/log/log1p/pow/sin/cos/tanh` are fixed-constant FDLIBM-derived
-  implementations in `src/fmath.hpp` built from exactly-rounded IEEE ops only
-  (+,−,×,÷, hardware sqrt/fma), ≤1 ulp for exp/log/log1p/sin/cos (measured
-  against glibc; `make fmath-test`). GEMM-class reductions (linear layers,
-  attention scores, delta-rule matmuls) use a fixed **8-lane fma-blocked
-  order** (`src/simd.hpp`) executed either with AVX-512 `vfmaddpd` or with
-  scalar `std::fma` — the *same* abstract IEEE op sequence, so both paths are
-  bitwise identical (`--kernels scalar` proves it); norm/softmax reductions
-  keep their sequential order. Every reduction order is independent of thread
-  count and ISA; compiled with `-ffp-contract=off`, no fast-math. Same inputs
-  ⇒ same bits on **any** IEEE-754 platform, with or without AVX-512,
-  independent of glibc/SLEEF versions.
-- **No dependencies.** Local HuggingFace cache resolver, safetensors mmap
-  reader and JSON parser are built in (~2 kLOC total). Weights stay mmapped in
-  bf16 with exact AVX-512 bf16→f64 conversion on the fly; ~52 GB of page
-  cache is enough for the 27B — no 210 GB f64 materialization. Warm-cache
-  forward at T≈90 on a Ryzen 9 9950X: 0.29 s (0.8B), 5.9 s (27B), ~2 s
-  (35B-A3B).
-- **Verified against HF transformers** op for op — see `VERIFICATION.md` for
-  the methodology and measured numbers, and `ARCHITECTURE.md` for the
-  line-referenced spec of everything the model computes.
+## What is implemented
+
+- Qwen3.5 dense and Qwen3.5-MoE checkpoint layouts used by Qwen3.5 and
+  Qwen3.6: tested with 0.8B, 2B, 9B, 27B, and 35B-A3B.
+- BF16 weights/activations with fixed reductions, plus a deterministic Q8_0
+  weight tier with activation-quantized MMVQ decode.
+- True one- or two-GPU tensor parallelism: vocab, heads, dense FFNs, experts,
+  KV caches, and the MTP layer are sharded. Cross-card reductions use
+  deterministic device-to-device copies and local reductions.
+- oneDNN/XMX prefill and speculative verification where it wins; custom SYCL
+  GEMV, attention, Gated DeltaNet, MoE, and Q8 kernels for the latency-bound
+  paths where it does not.
+- Full-attention KV caches plus constant-size recurrent Gated DeltaNet state.
+  A conservative planner chooses a context from checkpoint size, cache slope,
+  quantization, GPU count, chunk scratch, and MTP overhead.
+- Startup allocation of weights, caches, model scratch, oneDNN workspaces,
+  attention depth surfaces, and prompt-dependent Q8 MoE workspaces. Serving
+  defaults to aborting if a device allocation is attempted after prewarm.
+- Qwen vision: patch embedding, learned position interpolation, 2-D RoPE,
+  block-local vision attention, merger, image/video embedding injection, and
+  text 3-D M-RoPE. Video preprocessing follows Qwen's frame sampling and
+  timestamp expansion.
+- In-checkpoint MTP speculative decoding with a separate draft KV cache,
+  batched target verification, rejection rollback/replay, and exact or fast
+  verification modes.
+- OpenAI Chat Completions, legacy Completions, Responses, and Anthropic
+  Messages APIs with SSE streaming, cancellation, authentication, CORS,
+  metrics, and request tracing.
+- Sampling over the full vocabulary: temperature, top-k, top-p, min-p,
+  repetition/frequency/presence penalties, seed, logit bias, logprobs, and
+  stop strings.
+- Grammar-masked `json_object` and JSON Schema responses. Tool calls use
+  Qwen's native XML format internally and are translated to each wire
+  protocol; declared tool names and required/forced choices can be enforced
+  at sampling time.
+
+GGUF loading is intentionally not part of this runtime. Give it a local
+Hugging Face snapshot or a repo id already present in the local Hugging Face
+cache.
+
+## Hardware and model matrix
+
+The production path is built for Battlemage `bmg-g31` and tested with two
+31.9-GiB Arc Pro B70 cards under oneAPI 2026.0.
+
+| checkpoint | practical tier | cards | auto context |
+|---|---:|---:|---:|
+| Qwen3.5-0.8B | BF16 or Q8 | 1 | 262,144 |
+| Qwen3.5-2B | BF16 or Q8 | 1 | 262,144 |
+| Qwen3.5-9B | BF16 or Q8 | 1–2 | 262,144 |
+| Qwen3.6-27B | BF16 | 2 | 98,304 plain / 81,920 MTP |
+| Qwen3.6-27B | Q8 | 1 | 16,384 |
+| Qwen3.6-27B | Q8 | 2 | 262,144 |
+| Qwen3.6-35B-A3B | Q8 | 2 | 262,144 |
+
+Those are conservative allocation plans, rounded to 16K boundaries. Pass
+`--max-seq` to select another value up to the checkpoint's advertised
+262,144-token window. BF16 35B-A3B is larger than the usable dual-B70 budget;
+Q8 is the intended configuration. The server prints measured free VRAM after
+load and prewarm. Deepest-position prewarm has been run successfully at
+98,304 for 27B BF16 plain, 81,920 for 27B BF16 MTP, 16,384 for one-card 27B
+Q8, and the full 262,144 for 35B-A3B Q8 both plain and MTP.
 
 ## Build
 
-```sh
-make          # g++ -std=c++20 -O3 -march=native -ffp-contract=off -fopenmp
+Dependencies are Intel oneAPI 2026, oneDNN, CMake, a C++20 compiler, and a
+Python environment containing NumPy, Transformers, FastAPI/Uvicorn, Pillow,
+and the Hugging Face client. FFmpeg/FFprobe are required for video.
+
+```bash
+source /opt/intel/oneapi/setvars.sh
+
+cmake -B build-gpu \
+  -DQWEN_GPU=ON \
+  -DQWEN_GPU_DNNL=ON \
+  -DCMAKE_CXX_COMPILER=icpx \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build-gpu --target qwen-gpu qwen-intel-serve -j
 ```
 
-## Run
+`./build.sh` builds the CPU oracle/tests and the GPU targets. Use
+`./build.sh --cpu-only` when oneAPI is unavailable. The GPU build is AOT
+compiled for B70 and the CPU oracle remains in a compiler-isolated `build/`
+tree.
 
-```sh
-# token ids in → logits out (f64 [T, V] row-major in logits.bin)
-./qwen35-oracle --model Qwen/Qwen3.6-27B --ids 248045,846,198 --out out/run1
+## Quick start
 
-# resolve ids from a file; dump per-layer hidden states; pin threads
-./qwen35-oracle --model Qwen/Qwen3.6-27B --ids out/ids.txt \
-    --out out/run2 --dump-hidden --threads 32
+The examples use `/home/muks/torch/bin/python`; set `QWEN_PYTHON` or use
+another environment if desired.
 
-# MTP drafting oracle: backbone prefill + N greedy draft steps via the
-# in-checkpoint mtp.* head. Writes out/run3/mtp/{logits.bin [N,V], meta.json
-# with draft_tokens} alongside the usual backbone dumps.
-./qwen35-oracle --model Qwen/Qwen3.6-27B --ids out/ids.txt --out out/run3 \
-    --mtp --draft 8
+```bash
+source /opt/intel/oneapi/setvars.sh
 
-# BF16 execution semantics (the referee target for GPU/accelerator ports,
-# which are bf16/f16-native): storage-dtype values at every point stock HF
-# materializes a tensor, exact f64 arithmetic in between — verified BITWISE
-# against a rounding-instrumented HF reference (logits and every hidden state,
-# zero differing bytes). --attn flash skips the eager materialization of
-# attention scores/probs (fused-kernel semantics). --dtype f16 uses the same
-# machinery.
-./qwen35-oracle --model Qwen/Qwen3.6-27B --ids out/ids.txt \
-    --out out/run4 --dtype bf16
+# One-card small-model chat.
+/home/muks/torch/bin/python -m serve.chat \
+  --model Qwen/Qwen3.5-2B --gpus 1
 
-# cross-check: the sequential recurrent delta rule instead of HF's chunked
-# form (algebraically identical; agrees at the f64 accumulation-order floor)
-./qwen35-oracle --model Qwen/Qwen3.5-0.8B --ids out/ids.txt \
-    --out out/run5 --gdn recurrent
+# Dual-B70 27B BF16 server; context is planned automatically.
+/home/muks/torch/bin/python -m serve.server \
+  --model Qwen/Qwen3.6-27B --gpus 2 --port 8080
 
-# FAST bf16 engine (vdpbf16ps, f32 accumulate) — NOT the referee: a CANDIDATE
-# implementation with the numerics class of a bf16 GPU port, judged against
-# the oracle's own --dtype bf16 --attn flash contract via py/diff_lp.py.
-# 27B prefill: 1.37 s (66.4 tok/s), mean 105 ulp vs the contract, argmax 91/91,
-# bitwise-repeatable on a given machine. Dense checkpoints only (no MoE/MTP yet).
-./qwen35-oracle --model Qwen/Qwen3.6-27B --ids out/ids.txt \
-    --out out/run6 --exec bf16
+# One-B70 27B mode (Q8, conservative 16K auto context).
+/home/muks/torch/bin/python -m serve.server \
+  --model Qwen/Qwen3.6-27B --gpus 1 --q8 --port 8080
+
+# Dual-B70 flagship MoE configuration.
+/home/muks/torch/bin/python -m serve.server \
+  --model Qwen/Qwen3.6-35B-A3B --gpus 2 --q8 --port 8080
 ```
 
-`--model` accepts a snapshot directory or a repo id resolved through the local
-HF cache (`$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`,
-`refs/<revision>` → `snapshots/<commit>`; `--revision` selects a branch or a
-40-hex commit). The oracle never touches the network.
+Use `--pin-gpu 0`, `--pin-gpu 1`, or `--pin-gpu 0,1` to set the Level-Zero
+device selection and card count together. `--no-flash-prefill` disables the
+oneDNN/flash prefill tier for correctness experiments. Production should
+leave it enabled.
 
-Tokenization is done once, outside the oracle (ids are the interface —
-exactly what you want when refereeing):
+By default each engine prewarms its widest prefill and deepest decode, then
+arms allocation seal mode 2. This makes memory failure a startup event
+instead of a mid-request event. `--lazy-allocations` disables that policy for
+debugging; `--seal-allocs 0|1|2` overrides the post-load action.
 
-```sh
-/home/muks/torch/bin/python py/encode_prompt.py --model Qwen/Qwen3.6-27B \
-    --prompt "Why is the sky blue?" --chat --out out/ids.txt
+## In-checkpoint MTP
+
+No assistant checkpoint is needed: both Qwen3.6 checkpoints contain an
+`mtp.*` decoder layer and head.
+
+```bash
+/home/muks/torch/bin/python -m serve.server \
+  --model Qwen/Qwen3.6-27B --gpus 2 \
+  --mtp --draft-k 4 --port 8080
 ```
 
-## Dump format
+Fast oneDNN verification is the default. `--mtp-exact` selects the
+bitwise-neutral tiled verifier. MTP preserves plain greedy output and
+sampling uses target-model acceptance/rejection. It is workload-dependent:
+on the measured 27B BF16 chat case it raised decode from 17.0 to 44.7 tok/s
+at 89.3% acceptance; 35B-A3B's already-cheap active-expert decode was faster
+without MTP on the short measured case. Image and video input currently use
+the plain engine. For 27B, use BF16+MTP for throughput; use Q8 without MTP
+when maximum context or a one-card deployment matters.
 
-Each run writes into `--out`:
+## Image and video
 
-| file | contents |
-|---|---|
-| `logits.bin` | f64 `[T, vocab]` row-major |
-| `meta.json` | ids, shapes, model path, mode |
-| `hidden_XX.bin` | (with `--dump-hidden`) f64 `[T, hidden]`: `00` = embedding, `i+1` = output of decoder layer `i` (i < L−1), `L` = final-norm output — the same indexing HF's `output_hidden_states=True` produces, so layers align 1:1 |
-| `mtp/logits.bin` | (with `--mtp`) f64 `[n_draft, vocab]` per-step draft logits + `mtp/meta.json` with `draft_tokens` |
+The CLI accepts one local image or video:
 
-## Refereeing another implementation
+```bash
+/home/muks/torch/bin/python -m serve.chat \
+  --model Qwen/Qwen3.5-2B --gpus 1 \
+  --prompt "Describe this." --image photo.jpg
 
-1. Encode the prompt once with `encode_prompt.py`; feed the same ids to both.
-2. Have the candidate dump logits in the same trivial format (f64 `[T,V]` + meta).
-3. `python py/diff_logits.py out/oracle out/candidate` → max/mean abs diff,
-   relative diff, per-position argmax agreement, top-k overlap; with hidden
-   dumps on both sides it also prints the per-layer divergence table, which
-   localizes the first broken layer immediately.
+/home/muks/torch/bin/python -m serve.chat \
+  --model Qwen/Qwen3.6-27B --gpus 2 --q8 \
+  --prompt "Summarize the events." --video clip.mp4
+```
 
-Python tooling (uses the `/home/muks/torch` env):
+HTTP requests may interleave text, `image_url`, and `video_url` content
+parts. URLs may be `data:`, HTTP, or HTTPS; encoded media is capped at
+64 MiB. Video is uniformly sampled at 2 fps, bounded to 4–768 frames and a
+512-MiB decoded-frame budget, then expanded into timestamped per-frame vision
+blocks exactly as the Qwen processor expects. The decoded-media cache holds
+16 content-addressed entries.
 
-| script | purpose |
-|---|---|
-| `py/ref_forward.py` | HF-transformers f64 forward: `--load full` (tiny/0.8B) or `--load streamed` (27B/35B, weights materialized layer-by-layer); `--pure` lifts HF's hard-coded f32 casts to f64; `--dtype bf16\|f16` runs stock torch in that dtype, or (with `--pure`) the rounding-instrumented reference the oracle's `--dtype` is gated against; `--mtp` runs the draft-head reference |
-| `py/make_tiny.py` | tiny random qwen3_5 / qwen3_5_moe checkpoint (incl. mtp.* tensors) |
-| `py/diff_logits.py` | compare two dump dirs |
-| `py/diff_lp.py` | compare two low-precision dump dirs: ulp distances in the storage grid, argmax agreement |
-| `py/encode_prompt.py` | prompt → token ids (chat template optional) |
+The vision tower reserves 4096 input patches by default. Set
+`ORACLE_MAX_VISION_PATCHES` before startup to a value from 256 through 32768
+that is divisible by the checkpoint's merge unit. Larger values consume more
+upfront VRAM. Qwen3.5/Qwen3.6 has no audio tower; `input_audio` is rejected
+with a capability error.
 
-## Numerics policy (what "oracle" means here)
+## HTTP APIs
 
-Stock HF transformers, even when executed in f64, rounds several things
-through float32 (hard-coded casts): RMSNorm internals, RoPE tables/trig, the
-eager attention softmax, the **entire gated-DeltaNet scan**
-(`torch_chunk_gated_delta_rule` casts q/k/v/β/g to f32), the `A_log`/`a`
-casts in the decay computation, and the MoE router softmax. The oracle
-deliberately computes all of these in f64 — it defines the model function at
-maximum precision. Consequences:
+One server exposes:
 
-- vs **patched HF-f64** (the casts lifted, everything else HF's own code):
-  agreement at the f64 accumulation-order floor — this is the correctness
-  gate (measured: ~1e-14 tiny, ~2.5e-13 on the 0.8B, ~5e-13 on the 35B).
-- vs **stock HF-f64**: a measured ~4e-6-level gap fully attributable to those
-  f32 quirks (dominated by the f32 DeltaNet scan).
-- bf16/f16 production implementations sit orders of magnitude above both.
+- `POST /v1/chat/completions`
+- `POST /v1/completions`
+- `POST /v1/responses`
+- `POST /v1/messages`
+- `POST /v1/messages/count_tokens`
+- `GET /v1/models`, `/health`, and `/metrics`
 
-`--hf-f32-compat` additionally replicates stock HF's f32 sites (same cast
-placement; the scan run in f32 arithmetic). Measured caveat, worth knowing
-before reaching for it: it does **not** land closer to stock HF-f64 than the
-pure oracle does — "stock f32 numerics" is a noise cloud set by torch's SLEEF
-ulps and vectorized f32 reduction orders, which no independent implementation
-reproduces bit-for-bit. Pure f64 remains the default and the verified
-contract.
+Streaming is SSE on all three chat protocols. `--api-key` enables Bearer and
+`x-api-key` authentication, `--cors-origins` controls browser access, and
+`--trace-dir DIR` (or `ORACLE_TRACE_DIR`) records the request, normalized
+chat, exact rendered prompt, raw model output, SSE frames, and usage/error
+metadata. See [Serving](docs/serving.md) for request examples and protocol
+details.
 
-`--dtype bf16|f16` executes canonical low-precision storage semantics (see
-ARCHITECTURE.md "Low-precision execution modes"): rounded exactly where a
-stock `from_pretrained(dtype=bfloat16)` run materializes tensors, exact f64
-arithmetic between those points (f32-forced regions round each op to f32).
-Verified **bitwise** (logits and every per-layer hidden state, zero differing
-bytes) against a rounding-instrumented HF reference on the tiny family and
-Qwen3.5-0.8B; the measured gap to *stock* torch bf16 is the f32-scan /
-accumulation floor that separates any two correct bf16 implementations
-(VERIFICATION.md has the tables). Determinism and the libm-free property
-carry over unchanged.
+## Benchmarks
 
-Scope: batch 1, prefill logits (+ greedy MTP drafting via `--mtp`); text path
-(the vision tower is not implemented — `model.visual.*` is ignored exactly as
-`Qwen3_5ForCausalLM` ignores it). Everything is implemented per the installed
-transformers 5.13.0 source, in f64 (default), bf16 or f16 execution
-semantics; the MTP head follows llama.cpp's draft-mtp (the production
-consumer of the `mtp.*` tensors).
+`tools/bench.sh` exercises the same split-final-token prefill, logits
+download, host sampling, and decode path as serving:
+
+```bash
+./tools/bench.sh \
+  --model Qwen/Qwen3.6-27B --gpus 2 \
+  --prompt "Explain deterministic reductions." \
+  --decode 32 --repeats 3
+
+./tools/bench.sh \
+  --model Qwen/Qwen3.6-35B-A3B --gpus 2 --q8 \
+  --prompt-tokens 16,128,1024 --decode 32
+```
+
+Measured on 2× B70, oneDNN enabled, strict allocation sealing:
+
+| model/mode | prompt | prefill | decode | acceptance | free VRAM |
+|---|---:|---:|---:|---:|---:|
+| 9B BF16, 1 GPU | synthetic T=128 | 717.2 tok/s | 30.2 tok/s | — | 13.45 GiB |
+| 27B Q8 plain, 1 GPU | real chat, T=18 | 31.4 tok/s | 17.5 tok/s | — | 2.77 GiB |
+| 27B BF16 plain | synthetic T=91 | 312.4 tok/s | 16.9 tok/s | — | 4.95 / 6.18 GiB |
+| 27B BF16 plain | real chat, T=32 | 187.2 tok/s | 17.0 tok/s | — | 4.95 / 6.18 GiB |
+| 27B BF16 MTP k=4 | same | 183.1 tok/s | 44.7 tok/s | 89.3% | 4.42 / 5.65 GiB |
+| 27B Q8 plain | real chat, T=23 | 74.6 tok/s | 28.5 tok/s | — | 16.50 / 17.73 GiB |
+| 27B Q8 MTP k=4 | same | 72.9 tok/s | 20.9 tok/s | 75.0% | 16.17 / 17.40 GiB |
+| 35B-A3B Q8 plain | real chat, T=23 | 221.1 tok/s | 77.0 tok/s | — | 13.15 / 14.33 GiB |
+| 35B-A3B Q8 MTP k=4 | same | 213.1 tok/s | 73.0 tok/s | 75.0% | 12.69 / 13.87 GiB |
+
+These are batch-1 serving numbers, not isolated kernel timings. Prompt
+content and length affect both attention cost and MTP acceptance. Optional
+`--llama-pp` and `--llama-tg` values print ratios without discovering or
+inspecting another runtime. The CPU llama.cpp baseline already captured for
+27B is in [notes/llamacpp_setup.md](notes/llamacpp_setup.md). Against that
+length-matched T=91 baseline (70.52 prefill / 1.20 decode tok/s), the plain
+dual-B70 row above is 4.43× / 14.09× faster. That is explicitly a GPU-vs-CPU
+comparison; no unmeasured llama.cpp SYCL claim is implied.
+
+## Correctness and internals
+
+- [GPU engine and memory model](docs/gpu.md)
+- [Serving protocols, tools, JSON, and media](docs/serving.md)
+- [Float64 CPU oracle](docs/oracle.md)
+- [Remaining work and next-session handoff](docs/remaining-work.md)
+- [Qwen architecture contract](ARCHITECTURE.md)
+- [Verification methodology and measured gates](VERIFICATION.md)
+
+Run the local regression suite with:
+
+```bash
+ctest --test-dir build --output-on-failure
+/home/muks/torch/bin/python tests/serve_tests.py
+```
+
+The runtime is single-stream and batch 1 by design. Requests to one loaded
+engine serialize; run separate pinned processes for independent concurrent
+models.

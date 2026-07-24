@@ -1,5 +1,9 @@
-gemma4-oracle
 fmath-test
+build/
+build-gpu/
+compile_commands.json
 out/
+*.npy
+*.pyc
 __pycache__
 .vscode/

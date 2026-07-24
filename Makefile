@@ -21,4 +21,9 @@ fmath-test: tests/fmath_test.cpp src/fmath.hpp
 clean:
 	rm -f qwen35-oracle fmath-test
 
-.PHONY: clean
+test:
+	cmake --build build --target unit_tests fmath-test
+	ctest --test-dir build --output-on-failure
+	$${QWEN_PYTHON:-/home/muks/torch/bin/python} tests/serve_tests.py
+
+.PHONY: clean test

@@ -1,5 +1,53 @@
 # Verification
 
+## Production GPU and serving gates
+
+The sections below preserve the original float64-oracle verification record.
+The production SYCL path adds a second set of gates against that oracle,
+the deterministic low-precision twin, and stock Hugging Face processing:
+
+- dense and MoE tiny checkpoints exercise BF16/Q8, one/two-card reductions,
+  full attention, Gated DeltaNet, expert selection/combine, and MTP;
+- Qwen3.5-0.8B exercises real-checkpoint target and draft logits;
+- Qwen3.6-27B exercises two-card BF16 text, fast/exact target verification,
+  rollback/replay, and plain-vs-MTP greedy parity;
+- Qwen3.6-35B-A3B exercises two-card Q8 packed experts, grouped prefill,
+  singleton fusion, shared expert, MTP, and strict post-prewarm allocation
+  sealing;
+- the host suite exercises sampling, stop boundaries, Qwen tool XML,
+  tool-schema normalization/name forcing, thinking separation, context
+  slopes, image/video decoding, Responses video translation, the real Qwen
+  tokenizer/template, and the C++ JSON/JSON-Schema grammars.
+
+A live sealed-server smoke test on Qwen3.5-0.8B covers the HTTP boundary:
+`/health` succeeds; an ordinary Chat Completions request returns `OK` and
+stops on `<|im_end|>` without leaking special tokens; a strict schema request
+returns `{"ok": true}`; and `tool_choice:"required"` emits an OpenAI
+`tool_calls` item for the sole declared `echo` function with
+`{"text":"hello"}` and `finish_reason:"tool_calls"`. The small checkpoints'
+missing `generation_config.json` exposed an EOS-metadata gap during this
+test; stop IDs now also derive from Qwen's tokenizer configuration and are
+regression-tested alongside the list-valued 27B metadata.
+
+Multimodal comparisons use the checkpoint's Hugging Face processor as the
+input contract. On a synthetic video, the materialized prompt and grid
+expansion were exact; both paths selected token 760 (`The`), top-10 overlap
+was 9/10, and final-logit mean/max absolute error was 0.08178/0.53125. On an
+interleaved video+image prompt (44 text, 64 image, 12 video rows), top-1 again
+matched at 760, top-10 overlap was 10/10, and mean/max error was
+0.11438/0.60156. Those values are in the expected BF16 cross-implementation
+band.
+
+The allocation seal is part of the production gate, not merely a debugging
+switch. The 35B-A3B Q8 real-chat benchmark completes in both plain and MTP
+mode with seal mode 2 armed. A discovered 128-KiB prompt-dependent MMVQ
+singleton-expert growth was fixed by dimensioning the shared activation
+quantization workspace from the maximum local expert fan-out before the
+seal. Deepest-position sealed prewarms pass at 98,304 tokens for 27B BF16,
+81,920 with its MTP cache, 16,384 for one-card 27B Q8, and 262,144 for
+35B-A3B Q8 with and without MTP. Current measured serving results are
+maintained in the top-level [README](README.md).
+
 The oracle's correctness claim is: **it computes exactly the model function
 that transformers 5.13.0 defines for `qwen3_5` / `qwen3_5_moe`, at f64
 precision** — where "exactly" means agreement with HF's own code at the f64
