@@ -144,8 +144,11 @@ class GpuModel
         std::vector<Buf> v_cache;
 
         // Gated DeltaNet.
+        // qkv and z concatenated into ONE [Cl + Vdl, H] matrix: they read the
+        // same input, so at T == 1 they issue as a single GEMV over one
+        // contiguous weight stream. Rows [0, Cl) are qkv, [Cl, Cl + Vdl) are z;
+        // the prefill path takes them as two row-offset views.
         std::vector<Mat> gdn_qkv;
-        std::vector<Mat> gdn_z;
         std::vector<Mat> gdn_ba;
         std::vector<Mat> gdn_out;
         std::vector<Buf> gdn_conv_w;
@@ -188,6 +191,7 @@ class GpuModel
         Buf gdn_raw;
         Buf gdn_conv;
         Buf gdn_z;
+        Buf gdn_qkvz; // one row: fused qkv|z GEMV destination (T == 1 only)
         Buf gdn_beta;
         Buf gdn_a;
         Buf gdn_out;

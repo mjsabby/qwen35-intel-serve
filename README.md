@@ -217,8 +217,8 @@ Measured on 2× B70, oneDNN enabled, strict allocation sealing:
 
 | model/mode | prompt | prefill | decode | acceptance | free VRAM |
 |---|---:|---:|---:|---:|---:|
-| 27B BF16 plain | synthetic T=512 | 1576.9 tok/s | 17.3 tok/s | — | 4.93 / 6.16 GiB |
-| 27B BF16 plain | synthetic T=2048 | 1907.9 tok/s | 18.3 tok/s | — | 4.93 / 6.16 GiB |
+| 27B BF16 plain | synthetic T=512 | 1590.4 tok/s | 17.3 tok/s | — | 4.93 / 6.16 GiB |
+| 27B BF16 plain | synthetic T=2048 | 1913.1 tok/s | 18.4 tok/s | — | 4.93 / 6.16 GiB |
 | 27B Q8 plain | synthetic T=512 | 1050.0 tok/s | 26.9 tok/s | — | 16.48 / 17.71 GiB |
 | 27B Q8 plain | synthetic T=2048 | 1459.6 tok/s | 29.8 tok/s | — | 16.48 / 17.71 GiB |
 | 9B BF16, 1 GPU | synthetic T=128 | 717.2 tok/s | 30.2 tok/s | — | 13.45 GiB |
@@ -241,7 +241,7 @@ other B70 Qwen engines on this box and against llama.cpp's SYCL backend, all
 on identical token streams. Short version for 27B on two cards: this engine is
 ahead of llama.cpp in every prefill/decode quadrant — 1.44–1.72x on BF16
 prefill, 2.3x on Q8 prefill, 1.7–2.2x on decode — and `irun` still leads BF16
-decode (18.9 vs 18.3 tok/s). Optional `--llama-pp`/`--llama-tg` values print
+decode (18.9 vs 18.4 tok/s). Optional `--llama-pp`/`--llama-tg` values print
 ratios without discovering another runtime; the CPU baseline is in
 [notes/llamacpp_setup.md](notes/llamacpp_setup.md).
 

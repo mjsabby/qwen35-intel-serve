@@ -336,15 +336,15 @@ approximately the whole remaining 3%. Both engines now run oneDNN for every
 matmul, so closing it means beating oneDNN at these shapes, or changing the
 shapes. Concretely still open:
 
-- **fuse `gdn_qkv` + `gdn_z` into one matmul.** They read the same input
-  (`s.xn`) and are stored as two matrices, so they issue as two calls; the
-  dense MLP's `gate_up` is already one concatenated matrix issued through
-  `mm_split`, which is exactly why MLP measures 90% and GDN projections 78%.
-  Concatenate the two weights at upload and give `gdn_raw`/`gdn_z` adjacent
-  views of one buffer, the way irun's `qkvz` already is. Touches
-  `upload_all`, `allocate_scratch` and `forward_core`; no numerics change
-  (element-wise identical, one GEMM instead of two over disjoint output
-  columns).
+- ~~fuse `gdn_qkv` + `gdn_z` into one matmul~~ — **done**, and it behaved
+  exactly as the benchmark predicted. The two weights are now one
+  `[Cl + Vdl, H]` matrix; at `T == 1` they issue as a single GEMV into one
+  contiguous destination row, and prefill takes them as two row-offset views
+  (at `T > 1` the fused output rows would interleave). GDN projections
+  12.01 -> 11.63 ms (78% -> 80.5% of roofline), BF16 decode 18.31 -> 18.42
+  tok/s, **+0.6%** end to end. The block moved 3.2% where the isolated
+  benchmark said 5% for the qkv+z pair alone — consistent, since that pair is
+  73% of the block's bytes and the `out` projection did not change.
 
   Everything else on this axis has been measured and ruled out. On the real
   decode shapes, cold weights, one card:

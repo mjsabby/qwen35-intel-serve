@@ -74,7 +74,7 @@ Prefill (prompt tok/s):
 |---|---:|---:|---:|---:|
 | this repo, tier 0 (original scan) | 408.5 | 454.2 | 366.6 | 424.0 |
 | this repo, tier 1 (SLM scan) | 970.6 | 1064.0 | 743.1 | 920.3 |
-| **this repo, current default** | **1576.9** | **1907.9** | **1050.0** | **1459.6** |
+| **this repo, current default** | **1590.4** | **1913.1** | **1050.0** | **1459.6** |
 | qwen35-f64-oracle | 757.9 | 852.5 | 609.3 | 774.4 |
 | irun | 497.3 | 520.1 | n/a (BF16 only) | n/a |
 | llama.cpp SYCL | 910.4 | 1305.2 | 459.1 | 619.3 |
@@ -84,7 +84,7 @@ Decode (generated tok/s at that depth):
 | engine | BF16 @512 | BF16 @2048 | Q8 @512 | Q8 @2048 |
 |---|---:|---:|---:|---:|
 | this repo, tier 0 | 15.95 | 16.86 | 25.21 | 27.57 |
-| **this repo, current default** | 17.28 | **18.31** | **26.91** | **29.83** |
+| **this repo, current default** | 17.29 | **18.42** | **26.91** | **29.83** |
 | qwen35-f64-oracle | 14.1 | 12.0 | 21.4 | 16.8 |
 | irun | **19.0** | **18.9** | n/a | n/a |
 | llama.cpp SYCL | 9.94 | 9.81 | 13.77 | 13.51 |
@@ -105,8 +105,9 @@ prefill/decode quadrants:
   still excellent — the difference is that their recurrent scan and ours were
   both the bottleneck, and ours is now 4x faster than it was.
 - **irun still wins BF16 decode** (18.9 vs our 18.3), the one number in this
-  document that is not ours — but the margin is now 3.1%, down from 7%, after
-  moving the T==1 GEMVs onto oneDNN (below). It is far behind on prefill: its Qwen prefill
+  document that is not ours — but the margin is now 2.5%, down from 7%, after
+  moving the T==1 GEMVs onto oneDNN and fusing the GDN qkv+z projection
+  (below). It is far behind on prefill: its Qwen prefill
   loops the decode kernels per token, so it barely scales from 512 to 2048
   (497 -> 520).
 - Decode moved a little too (Q8 27.6 -> 29.6 at depth 2048): the scan is on

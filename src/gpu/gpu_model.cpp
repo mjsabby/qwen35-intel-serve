@@ -447,8 +447,13 @@ void GpuModel::upload_all()
             else
             {
                 require_bf16(*src.gdn_qkv);
+                require_bf16(*src.gdn_z);
+                // One matrix: q | k | v | z. qkv and z share the input, so a
+                // decode step issues one GEMV over one contiguous weight
+                // stream instead of two -- worth ~5% of this block, the same
+                // reason the dense MLP keeps gate and up in one matrix.
                 std::vector<uint16_t> packed(
-                    static_cast<size_t>(Cl * H));
+                    static_cast<size_t>((Cl + Vdl) * H));
                 const int64_t full_kd = cfg_.gdn_key_dim();
                 const int64_t full_vd = cfg_.gdn_value_dim();
                 const int64_t q0 = d * Kdl;
@@ -463,10 +468,11 @@ void GpuModel::upload_all()
                             src.gdn_qkv->bf16() +
                                 (2 * full_kd + v0) * H,
                             static_cast<size_t>(Vdl * H) * 2);
+                std::memcpy(packed.data() + Cl * H,
+                            src.gdn_z->bf16() + v0 * H,
+                            static_cast<size_t>(Vdl * H) * 2);
                 dst.gdn_qkv.push_back(
-                    upload_host_matrix(d, packed.data(), Cl, H));
-                dst.gdn_z.push_back(
-                    upload_rows(d, *src.gdn_z, v0, Vdl, H));
+                    upload_host_matrix(d, packed.data(), Cl + Vdl, H));
 
                 require_bf16(*src.gdn_b);
                 require_bf16(*src.gdn_a);
@@ -863,6 +869,7 @@ void GpuModel::allocate_scratch()
         s.gdn_raw = be_.alloc(d, chunk_ * Cl * kB16);
         s.gdn_conv = be_.alloc(d, chunk_ * Cl * kB16);
         s.gdn_z = be_.alloc(d, chunk_ * Vdl * kB16);
+        s.gdn_qkvz = be_.alloc(d, (Cl + Vdl) * kB16);
         s.gdn_beta = be_.alloc(d, chunk_ * nvl * kB16);
         s.gdn_a = be_.alloc(d, chunk_ * nvl * kB16);
         s.gdn_out = be_.alloc(d, chunk_ * Vdl * kB16);
@@ -1581,12 +1588,27 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
             }
             else
             {
+                // At T == 1 the fused [Cl + Vdl] output row IS gdn_raw
+                // followed by gdn_z, so the scan stages read views of it. At
+                // T > 1 the rows would interleave, so the two halves stay
+                // separate and the weight is used as two row-offset views.
+                const Buf raw_in = T == 1 ? s.gdn_qkvz : s.gdn_raw;
+                const Buf z_in =
+                    T == 1 ? view(s.gdn_qkvz, Cl * kB16) : s.gdn_z;
                 if (!probe().gdn_mm)
                 {
-                    mm(d, s.xn, l.gdn_qkv[static_cast<size_t>(d)], 0,
-                       s.gdn_raw, T, H, Cl);
-                    mm(d, s.xn, l.gdn_z[static_cast<size_t>(d)], 0,
-                       s.gdn_z, T, H, Vdl);
+                    if (T == 1)
+                    {
+                        mm(d, s.xn, l.gdn_qkv[static_cast<size_t>(d)], 0,
+                           s.gdn_qkvz, T, H, Cl + Vdl);
+                    }
+                    else
+                    {
+                        mm(d, s.xn, l.gdn_qkv[static_cast<size_t>(d)], 0,
+                           s.gdn_raw, T, H, Cl);
+                        mm(d, s.xn, l.gdn_qkv[static_cast<size_t>(d)], Cl,
+                           s.gdn_z, T, H, Vdl);
+                    }
                     if (T == 1)
                     {
                         mm_split(d, s.xn, l.gdn_ba[static_cast<size_t>(d)],
@@ -1603,14 +1625,14 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
                 if (!probe().gdn_conv)
                 {
                     be_.gdn_conv_silu(
-                        d, s.gdn_raw, l.gdn_conv_w[static_cast<size_t>(d)],
+                        d, raw_in, l.gdn_conv_w[static_cast<size_t>(d)],
                         l.gdn_conv_state[static_cast<size_t>(d)], s.gdn_conv,
                         T, Cl, cfg_.linear_conv_kernel_dim);
                 }
                 if (!probe().gdn_scan)
                 {
                     be_.gdn_recurrent(
-                        d, s.gdn_conv, s.gdn_z, s.gdn_beta, s.gdn_a,
+                        d, s.gdn_conv, z_in, s.gdn_beta, s.gdn_a,
                         l.gdn_A_log[static_cast<size_t>(d)],
                         l.gdn_dt_bias[static_cast<size_t>(d)],
                         l.gdn_norm[static_cast<size_t>(d)],
