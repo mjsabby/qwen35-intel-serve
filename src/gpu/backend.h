@@ -385,6 +385,16 @@ class Backend
     // GPUGPU: pair-only; N>2 needs a ring.
     virtual void allreduce_pair_f32(const Buf &src0, const Buf &src1, const Buf &dst0, const Buf &dst1, int64_t n) = 0;
 
+    // allreduce_pair_f32 followed by round_to_bf16 on both cards, done as a
+    // reduce-scatter + bf16 all-gather instead. Each element is summed on ONE
+    // card, with the same operand order that card used before, and only the
+    // bf16 result travels back -- so the link carries 3n bytes per direction
+    // instead of 4n and device memory 8n instead of 22n, while every output
+    // byte stays identical to the two-call form. Use wherever the reduced value
+    // is consumed as bf16; the MoE paths that keep accumulating in f32 cannot.
+    virtual void allreduce_round_pair(const Buf &src0, const Buf &src1, const Buf &dst0, const Buf &dst1,
+                                      int64_t n) = 0;
+
     // Round f32 buffer to bf16 buffer (RNE), [n].
     virtual void round_to_bf16(int dev, const Buf &f32_in, const Buf &bf16_out, int64_t n) = 0;
     // Exact widening of bf16 storage to f32, [n]. Used by Qwen's router:

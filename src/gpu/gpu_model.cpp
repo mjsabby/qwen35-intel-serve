@@ -1033,17 +1033,14 @@ void GpuModel::reduce_round_to_tmp(int64_t elements)
     }
     if (g_ == 2)
     {
-        be_.allreduce_pair_f32(scratch_[0].red_f32, scratch_[1].red_f32,
-                               scratch_[0].red2_f32, scratch_[1].red2_f32,
-                               elements);
+        // Fused reduce+round: same bytes out as reducing in f32 and rounding
+        // on both cards, without the f32 round trip through device memory.
+        // The hottest collective in the model -- twice per layer, every layer.
+        be_.allreduce_round_pair(scratch_[0].red_f32, scratch_[1].red_f32,
+                                 scratch_[0].tmp, scratch_[1].tmp, elements);
+        return;
     }
-    for (int d = 0; d < g_; ++d)
-    {
-        const Buf &src = g_ == 2 ? scratch_[static_cast<size_t>(d)].red2_f32
-                                 : scratch_[static_cast<size_t>(d)].red_f32;
-        be_.round_to_bf16(d, src, scratch_[static_cast<size_t>(d)].tmp,
-                          elements);
-    }
+    be_.round_to_bf16(0, scratch_[0].red_f32, scratch_[0].tmp, elements);
 }
 
 void GpuModel::moe_block(LayerBufs &layer, int64_t T)
@@ -1493,14 +1490,8 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
     }
     if (g_ == 2)
     {
-        be_.allreduce_pair_f32(scratch_[0].red_f32, scratch_[1].red_f32,
-                               scratch_[0].red2_f32, scratch_[1].red2_f32,
-                               T * H);
-        for (int d = 0; d < g_; ++d)
-        {
-            be_.round_to_bf16(d, scratch_[static_cast<size_t>(d)].red2_f32,
-                              scratch_[static_cast<size_t>(d)].h, T * H);
-        }
+        be_.allreduce_round_pair(scratch_[0].red_f32, scratch_[1].red_f32,
+                                 scratch_[0].h, scratch_[1].h, T * H);
     }
     if (media_rows)
     {
@@ -1738,16 +1729,8 @@ void GpuModel::mtp_prefill_chunk(const int32_t *ids, int64_t T,
     }
     if (g_ == 2)
     {
-        be_.allreduce_pair_f32(scratch_[0].red_f32,
-                               scratch_[1].red_f32,
-                               scratch_[0].red2_f32,
-                               scratch_[1].red2_f32, T * H);
-        for (int d = 0; d < g_; ++d)
-        {
-            be_.round_to_bf16(
-                d, scratch_[static_cast<size_t>(d)].red2_f32,
-                mtp_embed_[static_cast<size_t>(d)], T * H);
-        }
+        be_.allreduce_round_pair(scratch_[0].red_f32, scratch_[1].red_f32,
+                                 mtp_embed_[0], mtp_embed_[1], T * H);
     }
 
     // MTP row p consumes backbone h_{p-1}. The first row takes the hidden
@@ -1972,16 +1955,8 @@ void GpuModel::mtp_step(int32_t token, float *logits)
     }
     if (g_ == 2)
     {
-        be_.allreduce_pair_f32(scratch_[0].red_f32,
-                               scratch_[1].red_f32,
-                               scratch_[0].red2_f32,
-                               scratch_[1].red2_f32, H);
-        for (int d = 0; d < g_; ++d)
-        {
-            be_.round_to_bf16(
-                d, scratch_[static_cast<size_t>(d)].red2_f32,
-                mtp_embed_[static_cast<size_t>(d)], H);
-        }
+        be_.allreduce_round_pair(scratch_[0].red_f32, scratch_[1].red_f32,
+                                 mtp_embed_[0], mtp_embed_[1], H);
     }
 
     const bool first = mtp_cache_len_ == cache_len_;

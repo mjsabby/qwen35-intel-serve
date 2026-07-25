@@ -74,7 +74,7 @@ Prefill (prompt tok/s):
 |---|---:|---:|---:|---:|
 | this repo, tier 0 (original scan) | 408.5 | 454.2 | 366.6 | 424.0 |
 | this repo, tier 1 (SLM scan) | 970.6 | 1064.0 | 743.1 | 920.3 |
-| **this repo, tier 2 (column-parallel, default)** | **1562.3** | **1880.3** | **1045.9** | **1437.6** |
+| **this repo, tier 2 + fused reduce (default)** | **1578.9** | **1923.8** | **1045.5** | **1453.8** |
 | qwen35-f64-oracle | 757.9 | 852.5 | 609.3 | 774.4 |
 | irun | 497.3 | 520.1 | n/a (BF16 only) | n/a |
 | llama.cpp SYCL | 910.4 | 1305.2 | 459.1 | 619.3 |
@@ -84,7 +84,7 @@ Decode (generated tok/s at that depth):
 | engine | BF16 @512 | BF16 @2048 | Q8 @512 | Q8 @2048 |
 |---|---:|---:|---:|---:|
 | this repo, tier 0 | 15.95 | 16.86 | 25.21 | 27.57 |
-| **this repo, tier 2 (default)** | 16.61 | 17.52 | **26.81** | **29.60** |
+| **this repo, tier 2 + fused reduce (default)** | 16.69 | 17.66 | **27.09** | **29.82** |
 | qwen35-f64-oracle | 14.1 | 12.0 | 21.4 | 16.8 |
 | irun | **19.0** | **18.9** | n/a | n/a |
 | llama.cpp SYCL | 9.94 | 9.81 | 13.77 | 13.51 |
@@ -94,17 +94,17 @@ prefill/decode quadrants:
 
 | | BF16 pp512 | BF16 pp2048 | BF16 tg | Q8 pp512 | Q8 pp2048 | Q8 tg |
 |---|---:|---:|---:|---:|---:|---:|
-| ratio vs llama.cpp | 1.72x | 1.44x | 1.67-1.79x | 2.28x | 2.32x | 1.95-2.19x |
+| ratio vs llama.cpp | 1.73x | 1.47x | 1.68-1.80x | 2.28x | 2.35x | 1.97-2.21x |
 
 - **Q8 is a rout in both directions.** llama.cpp's quantized prefill runs its
   MMQ/dequant kernels; this engine dequantizes to a BF16 scratch and keeps
   most of the BF16 GEMM speed, so Q8 prefill is 2.3x theirs while Q8 decode is
   ~2.1x.
 - **BF16 prefill flipped.** It was llama.cpp's by 1305 to 1064 before the
-  column-parallel scan; it is now ours by 1880 to 1305. Their BF16 GEMM is
+  column-parallel scan; it is now ours by 1924 to 1305. Their BF16 GEMM is
   still excellent — the difference is that their recurrent scan and ours were
   both the bottleneck, and ours is now 4x faster than it was.
-- **irun still wins BF16 decode** (18.9 vs our 17.5), the one number in this
+- **irun still wins BF16 decode** (18.9 vs our 17.7), the one number in this
   document that is not ours. It is far behind on prefill: its Qwen prefill
   loops the decode kernels per token, so it barely scales from 512 to 2048
   (497 -> 520).
@@ -142,14 +142,36 @@ BF16, T=2048, baseline now 1.128 s):
 
 | phase skipped | pp tok/s | time attributed | share |
 |---|---:|---:|---:|
-| dense MLP | 3103.4 | 0.468 s | **41.5%** |
-| cross-card reduction | 2620.2 | 0.347 s | 30.7% |
-| Gated DeltaNet scan | 2399.4 | 0.275 s | 24.3% |
-| GDN projections | 2081.4 | 0.144 s | 12.8% |
+| dense MLP | 2891.4 | 0.406 s | **36.4%** |
+| cross-card reduction | 2638.6 | 0.338 s | 30.3% |
+| Gated DeltaNet scan | 2429.7 | 0.271 s | 24.3% |
 
-The scan went 1.111 s -> 0.275 s (4.0x) and is no longer the top cost. What
-is left is mostly real work: the FFN GEMMs and the two-card reduction. The
-next prefill lever is the reduction, not the scan.
+The scan went 1.111 s -> 0.271 s (4.1x) and is no longer the top cost. What
+is left is mostly real work: the FFN GEMMs and the two-card reduction.
+
+The reduction was the next target and only partly yielded. Fusing the round
+into the reduce (one kernel that pulls the peer partials and writes bf16
+straight out, instead of writing an f32 sum and reading it back) is bitwise
+identical and worth **+2.3%** on pp2048 — but it cuts device-memory traffic,
+and the reduction's cost is the *link*. `ORACLE_GPU_PROBE_LOCAL_REDUCE`, which
+replaces the cross-device legs with a local add, prices those legs at 0.268 s
+of the 0.338 s: **79% of the reduction is bytes on the wire.**
+
+Two ways to move fewer bytes were built and both are dead ends for now:
+
+| variant | link traffic | status |
+|---|---|---|
+| reduce-scatter + bf16 all-gather (`=scatter`) | 3n vs 4n | **bitwise identical**, hangs at 27B scale |
+| bf16 partial exchange (`=bf16`) | 2n vs 4n | oracle-equivalent, hangs at 27B scale |
+
+Both were validated end to end on Qwen3.5-0.8B at W=2 — the scatter form
+produces byte-identical logits, and the bf16 form scores mean 0.0221 / max
+0.2678 against the f64 oracle versus the default's 0.0235 / 0.1947, argmax
+19/20 either way. Both then failed to finish a 27B pp2048 run that the default
+completes in about a minute, spinning rather than blocking. The common factor
+is that each perturbs the cross-queue exchange the default keeps down to a
+single pair of events. Understanding that is the prerequisite for the ~10-20%
+of prefill still sitting in the interconnect.
 
 ## The fix, in two rounds
 
@@ -245,6 +267,51 @@ bits and was verified byte-for-byte against tier 0 — that gate pins the SLM
 rewrite (staging plus loop restructure) independently of the reordering
 question, and the column tier is then gated against the oracle rather than
 against those bits.
+
+## irun, layer by layer
+
+irun holds the one number in this document that is not ours — BF16 decode,
+18.9 vs 17.7 tok/s. Its Qwen path has no profiler (`IRUN_PROF` only
+instruments its Gemma forward), so this is a structural read of
+`common/qwen_tp_forward.hpp` against `GpuModel::forward_core`, plus a roofline.
+
+**Launch counts per decode layer are not the difference — we already use
+fewer.** Their GDN layer is norm, cvt, qkv matmul, z matmul, cvt, beta matmul,
+alpha matmul, cvt, one fused `gpu_gdn` (conv + gates + scan), gated rms norm,
+cvt, out matmul. Ours fuses beta+alpha into one split matmul and carries bf16
+activations throughout, so it has no `cvt` steps: norm, qkv, z, split(beta,
+alpha), conv, prep_qk, scan, out_norm, out matmul.
+
+**The two engines disagree about how to move partials between cards, and the
+disagreement is fundamental:**
+
+| | this repo | irun |
+|---|---|---|
+| exchange | copy-engine D2D pull into local scratch | kernels dereference the **peer's** pointer directly |
+| host syncs per collective | 0 (cross-queue events) | 2 (`gpu_sync` on both cards, before and after) |
+| residual add | separate `add_bf16` | fused into the reduce |
+
+irun's `tp_allreduce_add` does `gpu_add(g, r, x[r], x[r], o[c])` with `o[c]`
+owned by the other card. `docs/gpu.md` records why this engine refuses to do
+that on this driver: the first touch of an unmapped peer allocation returns
+silent zeros around 400 KB and takes the device out at 256 MB. irun gets away
+with it and skips the staging copy entirely; the price is two host
+synchronizations per collective, 256 of them per decoded token.
+
+**Where our decode time actually goes** (measured, 27B BF16 two cards,
+56.7 ms/token), against a 594 GB/s weight-streaming roofline:
+
+| phase | measured | roofline | efficiency |
+|---|---:|---:|---:|
+| dense MLP | 29.8 ms | 28.8 ms | **97%** |
+| everything else | 26.9 ms | 14.1 ms | 52% |
+| — of which GDN projections | 13.8 ms | 9.4 ms | 68% |
+
+The MLP GEMV is essentially perfect. The decode gap is entirely in the
+non-MLP half — the GDN and attention projections, the vocabulary head, and
+per-launch overhead — where we run at about half the bandwidth the weights
+alone would justify. That is the place to look for irun's 7%, and it is a
+different phase than prefill's bottleneck.
 
 ## Reproducing
 

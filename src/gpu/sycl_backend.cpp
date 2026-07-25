@@ -4654,6 +4654,189 @@ kernel void flash_partial(
         allreduce_pair_impl<float>(src0, src1, dst0, dst1, n);
     }
 
+    // allreduce_pair_f32 + round_to_bf16 fused into one pass: each card pulls
+    // the peer partials once and writes bf16 straight out, instead of writing
+    // an f32 sum and reading it back to round it. Device memory traffic per
+    // card drops from 22n bytes to 14n, and one kernel launch per card per
+    // collective disappears. Bitwise identical -- same operand order (dev0
+    // local+peer, dev1 peer+local; IEEE addition commutes), same single
+    // rounding. This is the hottest collective in the model: twice per layer.
+    // bf16-partial exchange: each card rounds its own partial, both cards
+    // exchange the rounded halves, and both sum bf16(a) + bf16(b) in f32 and
+    // round once more. Half the link bytes of the default, one exchange, and
+    // symmetric -- both cards evaluate the identical expression, so they hold
+    // identical bytes. Not bitwise equal to the default (the addends are
+    // pre-rounded); refereed against the f64 oracle.
+    void allreduce_round_pair_bf16(const Buf &src0, const Buf &src1, const Buf &dst0, const Buf &dst1, int64_t n)
+    {
+        ensure_comm(n * static_cast<int64_t>(sizeof(bf16)) * 2);
+        const float *S0 = as_f32(src0);
+        const float *S1 = as_f32(src1);
+        // Each comm buffer holds [local rounded | peer rounded].
+        bf16 *P0 = static_cast<bf16 *>(comm_[0].p);
+        bf16 *P1 = static_cast<bf16 *>(comm_[1].p);
+        bf16 *D0 = as_bf16m(dst0);
+        bf16 *D1 = as_bf16m(dst1);
+
+        qs_[0].parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { P0[i[0]] = bf16(S0[i[0]]); });
+        qs_[1].parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { P1[i[0]] = bf16(S1[i[0]]); });
+
+        auto b0 = qs_[0].ext_oneapi_submit_barrier();
+        auto b1 = qs_[1].ext_oneapi_submit_barrier();
+        auto c0 = qs_[0].submit([&](sycl::handler &h) {
+            h.depends_on(b1);
+            h.memcpy(P0 + n, P1, static_cast<size_t>(n) * sizeof(bf16));
+        });
+        auto c1 = qs_[1].submit([&](sycl::handler &h) {
+            h.depends_on(b0);
+            h.memcpy(P1 + n, P0, static_cast<size_t>(n) * sizeof(bf16));
+        });
+        qs_[0].ext_oneapi_submit_barrier({c1}); // q0 must not clobber P0 early
+        qs_[1].ext_oneapi_submit_barrier({c0});
+
+        // Same expression on both cards: rounded-dev0 + rounded-dev1.
+        qs_[0].parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+            D0[i[0]] = bf16(static_cast<float>(P0[i[0]]) + static_cast<float>(P0[n + i[0]]));
+        });
+        qs_[1].parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+            D1[i[0]] = bf16(static_cast<float>(P1[n + i[0]]) + static_cast<float>(P1[i[0]]));
+        });
+    }
+
+    void allreduce_round_pair(const Buf &src0, const Buf &src1, const Buf &dst0, const Buf &dst1,
+                              int64_t n) override
+    {
+        if (gpus() != 2)
+        {
+            throw std::runtime_error("allreduce_round_pair requires 2 GPUs");
+        }
+        if (n < 1)
+        {
+            return;
+        }
+        // DEFAULT is full width: both cards pull all n partials and reduce all
+        // of them, fused with the round. One cross-queue exchange, 4n bytes per
+        // direction.
+        //
+        // ORACLE_GPU_ALLREDUCE=scatter selects a reduce-scatter plus a bf16
+        // all-gather, which each card summing only its own half and shipping
+        // back the rounded result: 3n bytes per direction and half the device
+        // memory traffic, and it is BITWISE IDENTICAL (verified on 0.8B at
+        // W=2 -- every element is computed by the same expression on the same
+        // card either way). It is nevertheless NOT the default, because on this
+        // driver the second cross-queue exchange it needs is pathological at
+        // scale: a 27B pp2048 run that takes ~1 minute at full width had not
+        // finished after 17 minutes, spinning rather than blocked. Two
+        // cross-queue barrier pairs per collective, 128 collectives per chunk,
+        // appears to serialize the two in-order queues. Worth revisiting with a
+        // single-exchange formulation or a newer runtime -- the traffic
+        // argument is sound, the synchronization is what costs.
+        //
+        // ORACLE_GPU_ALLREDUCE=bf16 halves the link traffic instead, by
+        // exchanging bf16 partials: 2n bytes per direction, one exchange, no
+        // extra synchronization. BOTH cards round BOTH partials, so both still
+        // compute the same expression and hold identical bytes -- rounding only
+        // one side would leave the two cards disagreeing. It is the one variant
+        // here that is not bitwise equal to the others: the sum becomes
+        // bf16(bf16(a) + bf16(b)) rather than bf16(a + b), so it is gated
+        // against the f64 oracle rather than against the default's bits.
+        //
+        // BOTH alternatives below are EXPERIMENTAL AND KNOWN TO HANG at model
+        // scale. Each is correct and was validated end to end on Qwen3.5-0.8B
+        // at W=2, and each then failed to finish a 27B pp2048 run that takes
+        // ~1 minute on the default -- spinning, not blocked. Whatever the two
+        // have in common (both perturb the cross-queue exchange pattern that
+        // the default keeps minimal) is the thing to understand before either
+        // can ship. They are kept because the traffic arguments are sound and
+        // the measurements are worth redoing on a newer runtime.
+        static const int mode = [] {
+            const char *e = std::getenv("ORACLE_GPU_ALLREDUCE");
+            const std::string v = e ? e : "";
+            const int m = v == "scatter" ? 1 : (v == "bf16" ? 2 : 0);
+            if (m != 0)
+            {
+                std::fprintf(stderr,
+                             "[gpu] ORACLE_GPU_ALLREDUCE=%s is experimental and "
+                             "has hung on 27B-scale runs -- expect to have to "
+                             "kill this process\n",
+                             v.c_str());
+            }
+            return m;
+        }();
+        if (mode == 2)
+        {
+            allreduce_round_pair_bf16(src0, src1, dst0, dst1, n);
+            return;
+        }
+        const bool full_width = mode != 1;
+        // The range each card reduces. Scattered: dev0 takes the low half,
+        // dev1 the high one. Full: both take everything.
+        const int64_t split = n / 2;
+        const int64_t lo0 = 0;
+        const int64_t hi0 = full_width ? n : split;
+        const int64_t lo1 = full_width ? 0 : split;
+        const int64_t hi1 = n;
+        const int64_t cnt0 = hi0 - lo0;
+        const int64_t cnt1 = hi1 - lo1;
+        ensure_comm(std::max(cnt0, cnt1) * static_cast<int64_t>(sizeof(float)));
+
+        const float *S0 = as_f32(src0);
+        const float *S1 = as_f32(src1);
+        const float *C0 = static_cast<const float *>(comm_[0].p);
+        const float *C1 = static_cast<const float *>(comm_[1].p);
+        bf16 *D0 = as_bf16m(dst0);
+        bf16 *D1 = as_bf16m(dst1);
+
+        // scatter: each card pulls only the peer partials over its own range
+        auto b0 = qs_[0].ext_oneapi_submit_barrier();
+        auto b1 = qs_[1].ext_oneapi_submit_barrier();
+        auto c0 = qs_[0].submit([&](sycl::handler &h) {
+            h.depends_on(b1);
+            h.memcpy(comm_[0].p, S1 + lo0, static_cast<size_t>(cnt0) * sizeof(float));
+        });
+        auto c1 = qs_[1].submit([&](sycl::handler &h) {
+            h.depends_on(b0);
+            h.memcpy(comm_[1].p, S0 + lo1, static_cast<size_t>(cnt1) * sizeof(float));
+        });
+        qs_[0].ext_oneapi_submit_barrier({c1}); // q0 must not clobber src0 early
+        qs_[1].ext_oneapi_submit_barrier({c0}); // q1 must not clobber src1 early
+
+        // fused add + round. Operand order matches the unfused two-call form:
+        // dev0 local+peer, dev1 peer+local (IEEE addition commutes bitwise).
+        if (cnt0 > 0)
+        {
+            qs_[0].parallel_for(sycl::range<1>(cnt0), [=](sycl::id<1> i) {
+                const int64_t j = lo0 + static_cast<int64_t>(i[0]);
+                D0[j] = bf16(S0[j] + C0[i[0]]);
+            });
+        }
+        if (cnt1 > 0)
+        {
+            qs_[1].parallel_for(sycl::range<1>(cnt1), [=](sycl::id<1> i) {
+                const int64_t j = lo1 + static_cast<int64_t>(i[0]);
+                D1[j] = bf16(C1[i[0]] + S1[j]);
+            });
+        }
+        if (full_width)
+        {
+            return; // both cards already hold every element
+        }
+
+        // gather: each card pulls back the bf16 half the other one reduced
+        auto e0 = qs_[0].ext_oneapi_submit_barrier();
+        auto e1 = qs_[1].ext_oneapi_submit_barrier();
+        auto g0 = qs_[0].submit([&](sycl::handler &h) {
+            h.depends_on(e1);
+            h.memcpy(D0 + lo1, D1 + lo1, static_cast<size_t>(cnt1) * sizeof(bf16));
+        });
+        auto g1 = qs_[1].submit([&](sycl::handler &h) {
+            h.depends_on(e0);
+            h.memcpy(D1 + lo0, D0 + lo0, static_cast<size_t>(cnt0) * sizeof(bf16));
+        });
+        qs_[0].ext_oneapi_submit_barrier({g1}); // q0 must not clobber its half early
+        qs_[1].ext_oneapi_submit_barrier({g0});
+    }
+
     void round_to_bf16(int dev, const Buf &f32_in, const Buf &bf16_out, int64_t n) override
     {
         const float *X = as_f32(f32_in);

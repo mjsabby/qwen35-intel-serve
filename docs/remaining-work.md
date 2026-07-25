@@ -270,8 +270,39 @@ anything here. At the new default, 27B BF16 T=2048 (baseline 1.128 s):
 | Gated DeltaNet scan | 24.3% |
 | GDN projections | 12.8% |
 
-The cross-card reduction at 30.7% is the interesting one: it is pure overhead
-from tensor parallelism, not model work, and it is now second on the list.
+### Cross-card reduction — partly done, the interesting part is open
+
+The reduce and the round are now one kernel (`Backend::allreduce_round_pair`),
+which is bitwise identical to the old two-call form and worth +2.3% on BF16
+pp2048. But that saved *device memory* traffic, and the cost is the *link*:
+`ORACLE_GPU_PROBE_LOCAL_REDUCE` prices the cross-device legs at 0.268 s of the
+0.338 s the reduction takes, so **79% of it is bytes on the wire**.
+
+Two ways to send fewer bytes are implemented and both hang at 27B scale after
+validating cleanly on Qwen3.5-0.8B at W=2:
+
+- `ORACLE_GPU_ALLREDUCE=scatter` — reduce-scatter plus a bf16 all-gather, 3n
+  bytes per direction instead of 4n, **bitwise identical**;
+- `ORACLE_GPU_ALLREDUCE=bf16` — exchange bf16 partials, 2n bytes per
+  direction, oracle-equivalent (mean 0.0221 / max 0.2678 vs the default's
+  0.0235 / 0.1947, argmax 19/20 either way).
+
+Both spin rather than block, and both perturb the cross-queue exchange that
+the default keeps to a single event pair. Find out why that pattern degrades
+and roughly 10-20% of prefill is available. Note also that `irun` sidesteps
+the question entirely by having kernels read the peer's pointer directly — see
+[docs/comparison.md](comparison.md); this engine refuses to do that because
+that access pattern returns silent zeros and then kills the device on this
+driver, but it means their reduce moves no staged bytes at all.
+
+### Decode
+
+Different bottleneck, and the one place `irun` is still ahead (BF16 18.9 vs
+17.7 tok/s). Measured against a 594 GB/s weight-streaming roofline, the dense
+MLP GEMV runs at **97%** of what its weights alone would take, while
+everything else runs at **52%** — GDN projections alone are 13.8 ms against a
+9.4 ms roofline. The decode lever is the non-MLP projections and per-launch
+overhead, not the MLP and not the reduction (which is free at T=1).
 
 ### Q8 prefill
 
