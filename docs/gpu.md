@@ -45,13 +45,9 @@ Level-Zero V2 adapter establishes cross-device mappings at context creation and
 enabling access afterwards leaves peer reads silently broken. A byte-verified
 cross-copy self-check runs at startup.
 
-Kernels reading peer USM directly is therefore legal, and was re-measured on
-2026-07-25 as correct from 64 KiB to 512 MiB with no device loss. Older
-comments in this repository forbade it on correctness grounds; that
-justification was stale.
-
-Peer-read *bandwidth* turns entirely on access width. On a 20 MiB partial with
-a fused add and bf16 round:
+**One-way** peer reads from a kernel are legal and fast: verified correct from
+64 KiB to 512 MiB with no device loss, and bandwidth depends entirely on access
+width, not on peer-ness. On a 20 MiB partial with a fused add and bf16 round:
 
 | | time | link rate |
 |---|---:|---:|
@@ -60,13 +56,22 @@ a fused add and bf16 round:
 | copy-engine pull alone | 0.751 ms | 27.9 GB/s |
 | copy-engine pull + scalar local add (shipped) | 0.997 ms | 21.0 GB/s |
 
-A wide peer read saturates the link exactly like the copy engine, and folding
-the add into the stream beats pull-then-add by 1.33x. The engine nevertheless
-still pulls, because the peer-read allreduce hangs at 27B scale — see
-[remaining-work](remaining-work.md). The same table shows a separate, unclaimed
-win: the local elementwise add runs at 393.8 GB/s scalar against 827.7 GB/s
+**Simultaneous bidirectional peer reads, however, take the device out.** An
+all-reduce needs exactly that — each card reading the other's partial at the
+same time — and a standalone reproducer of just two barriers and two kernels,
+with no shared mutable state, raises `DEVICE_LOST` at **0.16 MiB**. It is not a
+missing synchronization; there is nothing left to synchronize. The copy-engine
+pull is therefore not a workaround for a stale driver bug, it is the only shape
+that works, and the long-standing rule in this repository against dereferencing
+peer pointers is correct — the symptoms it recorded (silent zeros around
+400 KB, device loss at 256 MB) describe the one-way case, which is actually
+fine.
+
+The same measurements expose a separate, unclaimed win with nothing to do with
+peers: a local elementwise add runs at 393.8 GB/s scalar against 827.7 GB/s
 with float4, so **every scalar `parallel_for` elementwise kernel in this
-backend is leaving about 2x on the table.**
+backend is leaving about 2x on the table** — though elementwise is a small
+enough share of the model that this is worth roughly 1% end to end.
 
 ## Execution tiers
 

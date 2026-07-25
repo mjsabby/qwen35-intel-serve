@@ -4745,114 +4745,106 @@ kernel void flash_partial(
         {
             return;
         }
-        // Both cards evaluate the SAME expression over the SAME operands --
-        // one of which is the peer's partial, read straight out of its memory
-        // by the kernel. No staging buffer, no copy leg, and the add rides
-        // along with the transfer instead of following it.
+        // The exchange is a copy-engine D2D pull into local scratch, fused
+        // with the bf16 round. It is NOT possible to do better by having the
+        // kernel read the peer's partial directly, and the reason is worth
+        // recording carefully because a first pass here got it wrong twice.
         //
-        // Reading peer USM from a kernel is legal here: one sycl::context spans
-        // both devices and peer access is enabled before it is created (see the
-        // constructor -- enabling it afterwards is what silently breaks peer
-        // reads, which is where this repository's old "never dereference peer
-        // pointers" rule came from). Re-verified 2026-07-25 as correct from
-        // 64 KiB to 512 MiB with no device loss.
+        // Reading peer USM from a kernel is legal on this box: one
+        // sycl::context spans both devices and peer access is enabled before it
+        // is created. ONE-WAY peer reads are correct and fast -- verified from
+        // 64 KiB to 512 MiB with no device loss, and a float4-wide peer read
+        // saturates the link at 27.9 GB/s, matching the copy engine, so folding
+        // the add into the stream beats pull-then-add by 1.33x on paper.
         //
-        // It has to be a WIDE read. Measured on a 20 MiB partial:
-        //     scalar peer add   2.098 ms   10.0 GB/s
-        //     float4 peer add   0.751 ms   27.9 GB/s
-        //     copy engine only  0.751 ms   27.9 GB/s
-        //     copy + local add  0.997 ms   21.0 GB/s
-        // A 4-byte-per-work-item peer read gets a third of the link; a float4
-        // read saturates it, matching the copy engine, and folding the add in
-        // then beats pull-then-add by 1.33x. (irun's `add` kernel is the scalar
-        // form, which is why reading the peer directly buys it nothing.)
+        // But an all-reduce needs BOTH cards reading each other AT THE SAME
+        // TIME, and that takes the device out. A standalone reproducer -- two
+        // barriers, two kernels, each card reading the other's buffer
+        // concurrently, no shared mutable state -- raises DEVICE_LOST at
+        // 0.16 MiB. It is not a missing synchronization; there is nothing left
+        // to synchronize. So the staging pull is not a workaround for a stale
+        // driver bug, it is the only shape that works, and the earlier comment
+        // in this file that forbade peer dereferences was right even though the
+        // symptoms it cited (silent zeros at ~400 KB, DEVICE_LOST at 256 MB)
+        // describe the one-way case, which is fine.
         //
-        // Element-wise and independent, so vectorizing changes no arithmetic:
-        // bitwise identical to the copy path and to the original two-call form,
-        // verified on 0.8B at W=2.
-        //
-        // AND YET IT IS NOT THE DEFAULT, because it HANGS on a 27B at W=2 --
-        // no output after 10 minutes on a run that takes ~2, one core spinning.
-        // It is the third variant to do this: reduce-scatter, bf16 partials and
-        // now the peer read all pass at 0.8B scale and all hang at 27B scale,
-        // while the copy-engine pull below is fine. Whatever they share is a
-        // property of this engine's cross-queue usage at depth (128 collectives
-        // per chunk, no host syncs, both queues deep) rather than of any one
-        // formulation -- that is the bug to find, and finding it is worth ~25%
-        // of the reduction, which the isolated benchmark says is there.
-        // ORACLE_GPU_ALLREDUCE=peer selects it anyway.
-        static const bool use_copy = [] {
+        // ORACLE_GPU_ALLREDUCE=scatter selects a reduce-scatter plus a bf16
+        // all-gather: 3n bytes per direction instead of 4n, half the device
+        // memory traffic, and bitwise identical (verified on 0.8B at W=2). Both
+        // of its transfers are copy-engine memcpys, so it is NOT the failure
+        // above -- but it still does not finish a 27B pp2048 run that takes
+        // ~1 minute at full width, and that remains unexplained. It is the open
+        // lead on this phase, worth ~25% of the collective.
+        static const bool full_width = [] {
             const char *e = std::getenv("ORACLE_GPU_ALLREDUCE");
-            const bool peer = e && std::string(e) == "peer";
-            if (peer)
+            const bool scatter = e && std::string(e) == "scatter";
+            if (scatter)
             {
                 std::fprintf(stderr,
-                             "[gpu] ORACLE_GPU_ALLREDUCE=peer is experimental and "
-                             "has hung on 27B-scale runs -- expect to have to kill "
-                             "this process\n");
+                             "[gpu] ORACLE_GPU_ALLREDUCE=scatter is experimental "
+                             "and has hung on 27B-scale runs\n");
             }
-            return !peer;
+            return !scatter;
         }();
+        const int64_t split = n / 2;
+        const int64_t lo0 = 0;
+        const int64_t hi0 = full_width ? n : split;
+        const int64_t lo1 = full_width ? 0 : split;
+        const int64_t hi1 = n;
+        const int64_t cnt0 = hi0 - lo0;
+        const int64_t cnt1 = hi1 - lo1;
+        ensure_comm(std::max(cnt0, cnt1) * static_cast<int64_t>(sizeof(float)));
+
         const float *S0 = as_f32(src0);
         const float *S1 = as_f32(src1);
         bf16 *D0 = as_bf16m(dst0);
         bf16 *D1 = as_bf16m(dst1);
 
-        if (use_copy)
-        {
-            ensure_comm(n * static_cast<int64_t>(sizeof(float)));
-            const float *C0 = static_cast<const float *>(comm_[0].p);
-            const float *C1 = static_cast<const float *>(comm_[1].p);
-            auto b0 = qs_[0].ext_oneapi_submit_barrier();
-            auto b1 = qs_[1].ext_oneapi_submit_barrier();
-            auto c0 = qs_[0].submit([&](sycl::handler &h) {
-                h.depends_on(b1);
-                h.memcpy(comm_[0].p, S1, static_cast<size_t>(n) * sizeof(float));
-            });
-            auto c1 = qs_[1].submit([&](sycl::handler &h) {
-                h.depends_on(b0);
-                h.memcpy(comm_[1].p, S0, static_cast<size_t>(n) * sizeof(float));
-            });
-            qs_[0].ext_oneapi_submit_barrier({c1});
-            qs_[1].ext_oneapi_submit_barrier({c0});
-            qs_[0].parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { D0[i[0]] = bf16(S0[i[0]] + C0[i[0]]); });
-            qs_[1].parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { D1[i[0]] = bf16(C1[i[0]] + S1[i[0]]); });
-            return;
-        }
+        const float *C0 = static_cast<const float *>(comm_[0].p);
+        const float *C1 = static_cast<const float *>(comm_[1].p);
 
-        const int64_t quads = n / 4;      // float4 body
-        const int64_t tail0 = quads * 4;  // scalar remainder
-        auto body = [&](sycl::queue &q, const std::vector<sycl::event> &dep, bf16 *D) {
-            return q.submit([&](sycl::handler &h) {
-                h.depends_on(dep);
-                h.parallel_for(sycl::range<1>(quads), [=](sycl::id<1> i) {
-                    const int64_t j = static_cast<int64_t>(i[0]) * 4;
-                    sycl::vec<float, 4> a, b;
-                    a.load(0, sycl::global_ptr<const float>(S0 + j));
-                    b.load(0, sycl::global_ptr<const float>(S1 + j));
-                    D[j + 0] = bf16(a[0] + b[0]);
-                    D[j + 1] = bf16(a[1] + b[1]);
-                    D[j + 2] = bf16(a[2] + b[2]);
-                    D[j + 3] = bf16(a[3] + b[3]);
-                });
-            });
-        };
+        // scatter: each card pulls the peer partials over its own range
         auto b0 = qs_[0].ext_oneapi_submit_barrier();
         auto b1 = qs_[1].ext_oneapi_submit_barrier();
-        auto e0 = body(qs_[0], {b1}, D0);
-        auto e1 = body(qs_[1], {b0}, D1);
-        if (tail0 < n)
+        auto c0 = qs_[0].submit([&](sycl::handler &h) {
+            h.depends_on(b1);
+            h.memcpy(comm_[0].p, S1 + lo0, static_cast<size_t>(cnt0) * sizeof(float));
+        });
+        auto c1 = qs_[1].submit([&](sycl::handler &h) {
+            h.depends_on(b0);
+            h.memcpy(comm_[1].p, S0 + lo1, static_cast<size_t>(cnt1) * sizeof(float));
+        });
+        qs_[0].ext_oneapi_submit_barrier({c1}); // q0 must not clobber src0 early
+        qs_[1].ext_oneapi_submit_barrier({c0}); // q1 must not clobber src1 early
+
+        // fused add + round. Operand order matches the unfused two-call form:
+        // dev0 local+peer, dev1 peer+local (IEEE addition commutes bitwise).
+        qs_[0].parallel_for(sycl::range<1>(cnt0), [=](sycl::id<1> i) {
+            const int64_t j = lo0 + static_cast<int64_t>(i[0]);
+            D0[j] = bf16(S0[j] + C0[i[0]]);
+        });
+        qs_[1].parallel_for(sycl::range<1>(cnt1), [=](sycl::id<1> i) {
+            const int64_t j = lo1 + static_cast<int64_t>(i[0]);
+            D1[j] = bf16(C1[i[0]] + S1[j]);
+        });
+        if (full_width)
         {
-            qs_[0].parallel_for(sycl::range<1>(n - tail0),
-                                [=](sycl::id<1> i) { const int64_t j = tail0 + static_cast<int64_t>(i[0]);
-                                                     D0[j] = bf16(S0[j] + S1[j]); });
-            qs_[1].parallel_for(sycl::range<1>(n - tail0),
-                                [=](sycl::id<1> i) { const int64_t j = tail0 + static_cast<int64_t>(i[0]);
-                                                     D1[j] = bf16(S0[j] + S1[j]); });
+            return; // both cards already hold every element
         }
-        // Neither card may overwrite its own partial while the peer still reads it.
-        qs_[0].ext_oneapi_submit_barrier({e1});
-        qs_[1].ext_oneapi_submit_barrier({e0});
+
+        // gather: each card pulls back the bf16 half the other one reduced
+        auto e0 = qs_[0].ext_oneapi_submit_barrier();
+        auto e1 = qs_[1].ext_oneapi_submit_barrier();
+        auto g0 = qs_[0].submit([&](sycl::handler &h) {
+            h.depends_on(e1);
+            h.memcpy(D0 + lo1, D1 + lo1, static_cast<size_t>(cnt1) * sizeof(bf16));
+        });
+        auto g1 = qs_[1].submit([&](sycl::handler &h) {
+            h.depends_on(e0);
+            h.memcpy(D1 + lo0, D0 + lo0, static_cast<size_t>(cnt0) * sizeof(bf16));
+        });
+        qs_[0].ext_oneapi_submit_barrier({g1});
+        qs_[1].ext_oneapi_submit_barrier({g0});
     }
 
     void round_to_bf16(int dev, const Buf &f32_in, const Buf &bf16_out, int64_t n) override

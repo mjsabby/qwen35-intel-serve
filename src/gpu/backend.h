@@ -378,12 +378,13 @@ class Backend
     // Each device PULLS the other's src via a copy-engine D2D memcpy into local
     // scratch (direct over PCIe, no host staging), then adds locally. IEEE f32
     // addition commutes bitwise, so both devices hold identical sums.
-    // Kernels reading peer USM directly is legal here (one spanning context,
-    // peer access enabled before context creation) and a float4-wide peer read
-    // saturates the link at 27.9 GB/s, matching the copy engine -- only the
-    // scalar form is slow (10.0 GB/s). The pull is kept because the peer-read
-    // allreduce hangs at model scale, not because it is slower. See
-    // sycl_backend.cpp.
+    // Kernels must not read peer USM in an all-reduce. ONE-WAY peer reads are
+    // legal and fast here (one spanning context, peer access enabled before
+    // context creation; correct from 64 KiB to 512 MiB, and a float4-wide read
+    // saturates the link at 27.9 GB/s). But an all-reduce needs BOTH cards
+    // reading each other simultaneously, and that raises DEVICE_LOST at
+    // 0.16 MiB -- reproduced standalone with two barriers and two kernels. The
+    // copy-engine pull is the only shape that works. See sycl_backend.cpp.
     // GPUGPU: pair-only; N>2 needs a ring.
     virtual void allreduce_pair_f32(const Buf &src0, const Buf &src1, const Buf &dst0, const Buf &dst1, int64_t n) = 0;
 

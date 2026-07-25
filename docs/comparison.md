@@ -298,16 +298,22 @@ owned by the other card, skipping the staging copy entirely. This engine can do
 that too — one spanning context, peer access enabled ahead of context creation,
 re-verified correct from 64 KiB to 512 MiB.
 
-The interesting part is that **irun's version of it is the slow version**.
-Their `add` kernel is `y[i] = a[i] + b[i]`, one float per work-item, and a
+Two things about that. First, **irun's version of it is the slow version**:
+their `add` kernel is `y[i] = a[i] + b[i]`, one float per work-item, and a
 4-byte-per-work-item peer read gets 10.0 GB/s where the copy engine gets 27.9.
-A float4 peer read gets 27.9 GB/s — the link, saturated — so peer-ness was
-never the problem, access width was. Folding the add into a wide peer read is
-the fastest formulation measured here (0.751 ms against 0.997 for
-pull-then-add, 1.33x), and it is *not* shipped because it hangs at 27B scale;
-see [remaining-work](remaining-work.md). irun therefore pays a 2.8x lower link
-rate on its reduce *and* two host synchronizations per collective, 256 of them
-per decoded token, so the reduce is not where its decode lead comes from.
+A float4 peer read gets the full 27.9 — access width, not peer-ness. Their
+whole allreduce is still only 1.89 ms/token, because at `T = 1` each collective
+moves just `E` floats, so this costs them ~0.3% and is not where their decode
+lead comes from.
+
+Second, and more important: **this engine cannot adopt their approach at all.**
+One-way peer reads are fine, but an all-reduce needs both cards reading each
+other simultaneously, and that raises `DEVICE_LOST` at 0.16 MiB — reproduced
+standalone with two barriers and two kernels and no shared state. irun gets
+away with it because at `T = 1` its two peer-reading kernels are small and fast
+enough not to genuinely overlap; the same formulation dies the moment the
+transfers are large enough to run concurrently, which is exactly what prefill
+needs. See [docs/gpu.md](gpu.md).
 
 ### Block-by-block, both engines instrumented
 

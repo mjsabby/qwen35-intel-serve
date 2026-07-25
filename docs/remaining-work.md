@@ -289,23 +289,37 @@ validating cleanly on Qwen3.5-0.8B at W=2:
 
 Both spin rather than block, and both perturb the cross-queue exchange that
 the default keeps to a single event pair. Find out why that pattern degrades
-and roughly 10-20% of prefill is available. A third variant, and the fastest one measured, is to drop the staging copy and
-have the kernel read the peer partial directly — legal here (one spanning
-context, peer access enabled before context creation) and re-verified correct
-from 64 KiB to 512 MiB. It must be a WIDE read: 4 B per work-item gets
-10.0 GB/s, float4 gets 27.9, which is the link saturated and exactly what the
-copy engine achieves. Folding the add into that stream measures 0.751 ms
-against 0.997 for pull-then-add, a 1.33x win, and it is bitwise identical.
-`ORACLE_GPU_ALLREDUCE=peer` selects it — and it hangs at 27B scale like the
-other two.
+and roughly 10-20% of prefill is available. A third variant, dropping the staging copy so the kernel reads the peer
+partial directly, was the fastest thing measured (0.751 ms against 0.997 for
+pull-then-add, and bitwise identical) — **and it is impossible.** It has been
+removed rather than left behind a flag, because selecting it can take a GPU
+out of the machine.
 
-**Three for three is the finding.** Reduce-scatter, bf16 partials and the
-direct peer read all pass at 0.8B and all hang at 27B, while the shipped
-copy-engine pull is fine. That points at something shared — this engine runs
-128 collectives per chunk with no host syncs and both queues deep, and every
-variant perturbs that pattern somewhere — rather than at any one formulation.
-Debug that and roughly 25% of the reduction is available, with the isolated
-benchmark already saying it is there.
+The root cause is now known and it is not a synchronization bug. One-way peer
+reads from a kernel are correct and fast at every size tried, 64 KiB through
+512 MiB. But an all-reduce needs BOTH cards reading each other at the same
+time, and a standalone reproducer — two barriers, two kernels, no shared
+mutable state, nothing left to order — raises `DEVICE_LOST` at **0.16 MiB**.
+The bisect that led there is worth keeping: the peer variant completed a 27B
+run at `--chunk 128` (many small collectives) and hung at `--chunk 1024` (one
+large one), which ruled out queue depth and pointed at transfer size, and from
+there at concurrency. It also explains why `irun` gets away with the same
+formulation: at `T = 1` its peer-reading kernels are too small and quick to
+genuinely overlap.
+
+So the repository's long-standing rule against dereferencing peer pointers is
+**correct**, and an earlier commit in this series that retracted it as stale
+was wrong — the symptoms that rule recorded describe the one-way case, which
+is fine, but the conclusion it drew was right.
+
+That leaves **reduce-scatter** as the one open lead, and it is now more
+interesting rather than less: both of its transfers are copy-engine memcpys, so
+it is *not* the failure above, and it still does not finish a 27B pp2048 run
+that takes ~1 minute at full width. `ORACLE_GPU_ALLREDUCE=scatter` selects it.
+It is bitwise identical, moves 3n bytes per direction instead of 4n, halves the
+device-memory traffic, and is worth ~25% of a collective that is 30% of
+prefill. Finding out why it stalls is the highest-value open item on this
+phase.
 
 Separately, the same benchmark exposed an unclaimed win nothing to do with
 peers: a **local** elementwise add runs 393.8 GB/s scalar and 827.7 GB/s with
