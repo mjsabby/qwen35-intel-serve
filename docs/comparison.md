@@ -308,8 +308,56 @@ see [remaining-work](remaining-work.md). irun therefore pays a 2.8x lower link
 rate on its reduce *and* two host synchronizations per collective, 256 of them
 per decoded token, so the reduce is not where its decode lead comes from.
 
-**Where our decode time actually goes** (measured, 27B BF16 two cards,
-56.7 ms/token), against a 594 GB/s weight-streaming roofline:
+### Block-by-block, both engines instrumented
+
+irun's Qwen path had no profiler (`IRUN_PROF` only instruments its Gemma
+forward), so one was ported to `tp_card_worker`, its real decode path — card 0
+only, `gpu_sync` at each block boundary, same shape as their WI-7a profiler.
+Both engines, 27B BF16 two cards, 64 decode steps, per token:
+
+| block | ours | irun |
+|---|---:|---:|
+| FFN / dense MLP | 31.96 ms | 30.56 ms |
+| GDN projections | 12.01 ms ¹ | 8.26 ms ¹ |
+| GDN conv + scan + norm | **1.09 ms** ² | 3.96 ms |
+| full attention | 1.63 ms ³ | 4.52 ms ³ |
+| rms norms + converts | — | 2.22 ms |
+| allreduce (x2/layer) | free at T=1 | 1.89 ms |
+| **total** | **54.85 ms** | 51.39 ms serialized / 53.8 actual |
+
+¹ **the buckets do not align**: ours includes the GDN *output* projection,
+irun's does not (theirs falls in the conv+scan bucket). The raw 12.01 vs 8.26
+is therefore not a like-for-like gap.
+² ours is prep+scan+norm with conv excluded; irun's includes conv.
+³ ours is the score/softmax/PV core only; irun's is the whole block including
+Q/K/V/O projections.
+
+Normalizing the two comparable buckets to the 594 GB/s weight roofline removes
+the bucket mismatch:
+
+| bucket | measured | roofline | efficiency |
+|---|---:|---:|---:|
+| ours, MLP | 31.96 ms | 28.81 ms | 90% |
+| irun, FFN | 30.56 ms | 28.81 ms | **94%** |
+| ours, GDN projections (incl. out) | 12.01 ms | 9.36 ms | 78% |
+| irun, GDN projections (excl. out) | 8.26 ms | 6.82 ms | **83%** |
+
+**There is no smoking gun.** irun is 4-5 percentage points more efficient on
+both GEMM-bound blocks, and that spread accounts for essentially the whole
+remaining 3% — the decode gap is diffuse GEMM efficiency, not a structural
+difference, now that both engines run oneDNN for every matmul. Two things this
+does settle:
+
+- **the column-parallel scan wins at decode too** — 1.09 ms against 3.96 ms,
+  and irun's bucket is the one that also carries the conv;
+- **irun's scalar peer read costs it almost nothing here.** Their whole
+  allreduce is 1.89 ms/token (3.7%), which matches the arithmetic: at decode
+  each collective moves only `E` = 5120 floats, so 10.0 GB/s versus 27.9 is
+  worth ~0.3% of a token. It is a prefill-sized problem, and their prefill is
+  3.6x behind ours for an unrelated reason.
+
+**Where our decode time went** before that instrumentation existed (27B BF16
+two cards, 56.7 ms/token), against the same roofline:
 
 | phase | measured | roofline | efficiency |
 |---|---:|---:|---:|

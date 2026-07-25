@@ -325,15 +325,29 @@ non-MLP projections and per-launch overhead, not the MLP and not the reduction
 
 Most of the gap closed by routing `T == 1` GEMVs to oneDNN, which the repo
 already had a forensic lever for and which irun was right about: +4.0% decode,
-now the default, oracle-refereed, MTP acceptance unchanged. What is left:
+now the default, oracle-refereed, MTP acceptance unchanged.
 
-- re-run the roofline split now that the GEMV changed — the 52% figure is from
-  the hand kernel and the remaining inefficiency has not been re-attributed;
+Both engines have since been instrumented block by block (a profiler was ported
+into irun's `tp_card_worker`; see [comparison](comparison.md)) and the answer is
+that **there is no single hotspot left**. Normalized to the weight roofline,
+irun is 4-5 percentage points more efficient on both GEMM-bound blocks — MLP
+94% vs our 90%, GDN projections 83% vs our 78% — and that spread is
+approximately the whole remaining 3%. Both engines now run oneDNN for every
+matmul, so closing it means beating oneDNN at these shapes, or changing the
+shapes. Concretely still open:
+
+- the two GEMM buckets are 4-5pp off oneDNN's best on the same primitives;
+  worth checking whether the weight layout we hand oneDNN (a `[D,O]` view with
+  strides `{1,D}`) costs a reorder that irun's identical-looking call avoids;
 - per-launch overhead: the column-parallel scan added two launches per GDN
   layer, roughly 96 more per decoded token. Folding the gates into
   `gdn_prep_qk` would give them back;
-- the vocabulary head is not separately priced yet — there is no `skip_head`
-  probe.
+- the vocabulary head is not separately priced — there is no `skip_head` probe.
+
+Settled and not worth revisiting: the column-parallel scan wins at decode too
+(1.09 ms against irun's 3.96 ms, and their bucket also carries the conv), and
+irun's scalar peer read costs it ~0.3% of a decoded token, not the 7% the raw
+bandwidth number suggests — at `T = 1` each collective moves only `E` floats.
 
 ### Q8 prefill
 
