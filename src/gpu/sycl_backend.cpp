@@ -50,6 +50,9 @@ constexpr int kSG = 32;  // subgroup size used for dot reductions
 // scratch) still fit alongside a 128x128 f32 head state.
 constexpr int64_t kGdnSlmBytes = 96 * 1024;
 constexpr int64_t kGdnMaxWg = 1024;
+// Columns (subgroups) per work-group in the column-parallel scan. 4 matches
+// the shape that fills a B70 Xe core without shrinking the grid.
+constexpr int kGdnCols = 4;
 // Attention scores: max_keys f32 per work-group. Above this many they no longer
 // fit the 128KB SLM (32760 leaves room for red[]), so they move to a global-mem
 // scratch. That scratch is T*n*max_keys f32 — fine for a decode step, capped so
@@ -1048,15 +1051,26 @@ class SyclBackend final : public Backend
         }
 
         expf_nofma_ = std::getenv("ORACLE_GPU_EXPF_NOFMA") != nullptr;
-        // GDN scan tier: 0 pins the device-memory reference kernel (the A/B
-        // gate LPD=1 is checked against), 1|2|4|8 select the SLM scan's lanes
-        // per output column.
+        // GDN scan tier. 2 (default) is the column-parallel scan: one subgroup
+        // per state column, state in registers, output norm in its own kernel.
+        // 1 is the SLM scan (one work-group per value head), whose lanes per
+        // output column ORACLE_GPU_GDN_LPD selects. 0 pins the device-memory
+        // reference the SLM tier at LPD=1 is bitwise-checked against.
+        if (const char *tier = std::getenv("ORACLE_GPU_GDN_TIER"))
+        {
+            const int v = std::atoi(tier);
+            if (v >= 0 && v <= 2)
+            {
+                gdn_tier_ = v;
+            }
+        }
         if (const char *lpd = std::getenv("ORACLE_GPU_GDN_LPD"))
         {
             const int v = std::atoi(lpd);
             if (v == 0 || v == 1 || v == 2 || v == 4 || v == 8)
             {
                 gdn_lpd_ = v;
+                gdn_tier_ = v == 0 ? 0 : 1;  // pinning LPD selects the SLM tier
             }
         }
 #if ORACLE_GPU_DNNL
@@ -5360,6 +5374,233 @@ kernel void flash_partial(
         }
     }
 
+    // ---- Column-parallel Gated DeltaNet scan -------------------------------
+    //
+    // The SLM tier below is capped at ONE work-group per value head, and no
+    // amount of lane cooperation inside those work-groups lifts the cap. The
+    // reason is the fused output RMSNorm: it reduces over all dv columns, so
+    // every column has to sit in the same work-group. On a 27B at W=2 that is
+    // 24 work-groups for the entire card.
+    //
+    // Splitting the norm into its own kernel removes the constraint, and then
+    // one SUBGROUP can own one state column: the column lives in registers
+    // (dk/kSG floats per lane), the two per-token dot products become subgroup
+    // shuffle trees instead of SLM trees, and the state never moves during the
+    // token loop -- it is read once at entry and written once at exit. The card
+    // runs nvh * dv / kGdnCols work-groups (768 on that same 27B, 32x the SLM
+    // tier) and the scan stops being the prefill bottleneck.
+    //
+    // Three kernels, running the fused kernel's stages in the same order:
+    //   gdn_prep_qk : per (t, k-head)   l2-normalized q and k
+    //   gdn_scan_cols : per (head, column)  the recurrent scan itself
+    //   gdn_out_norm : per (t, v-head)  output RMSNorm, norm weight, z gate
+    // Each stage keeps the element order the fused kernel used, and none of
+    // them branches on T, so the three together stay chunk-invariant: T tokens
+    // in one call equals one token T times, bitwise (see gdn_scan_slm below on
+    // why that is a per-kernel property and not a whole-model one).
+    //
+    // NOTE: this tier stores the recurrent state COLUMN-major (st[d*dk + j]) so
+    // a subgroup's lanes read consecutive floats. The SLM tier stores it
+    // row-major. The state is opaque outside these kernels, but the tier must
+    // therefore stay fixed for the lifetime of a model.
+    void gdn_prep_qk(int dev, const bf16 *QKV, float *QN, float *KN, int64_t T,
+                     int nkh, int nvh, int dk, int dv)
+    {
+        const int64_t kd_all = static_cast<int64_t>(nkh) * dk;
+        const int64_t vd_all = static_cast<int64_t>(nvh) * dv;
+        const int wg = dk;
+        qs_[dev].submit([&](sycl::handler &h) {
+            sycl::local_accessor<float, 1> buf(dk, h);
+            sycl::local_accessor<float, 1> red(wg, h);
+            h.parallel_for(
+                sycl::nd_range<1>(T * static_cast<int64_t>(nkh) * wg, wg),
+                [=](sycl::nd_item<1> it) {
+                    const int64_t gid = it.get_group(0);
+                    const int64_t t = gid / nkh;
+                    const int kh = static_cast<int>(gid % nkh);
+                    const int d = static_cast<int>(it.get_local_id(0));
+                    const bf16 *row = QKV + t * (2 * kd_all + vd_all);
+                    const float qscale =
+                        1.0f / sycl::sqrt(static_cast<float>(dk));
+
+                    // q: sum of bf16-rounded squares, halving tree, then the
+                    // bf16 normalize-and-scale the fused kernel applied.
+                    const float q = static_cast<float>(row[kh * dk + d]);
+                    buf[d] = q;
+                    red[d] = static_cast<float>(bf16(q * q));
+                    it.barrier(sycl::access::fence_space::local_space);
+                    for (int off = wg / 2; off > 0; off >>= 1)
+                    {
+                        if (d < off)
+                        {
+                            red[d] += red[d + off];
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+                    }
+                    const bf16 qsum(red[0]);
+                    const bf16 qeps(static_cast<float>(qsum) + 1.0e-6f);
+                    const bf16 qrn(1.0f /
+                                   sycl::sqrt(static_cast<float>(qeps)));
+                    QN[(t * nkh + kh) * dk + d] =
+                        static_cast<float>(
+                            bf16(buf[d] * static_cast<float>(qrn))) *
+                        qscale;
+                    it.barrier(sycl::access::fence_space::local_space);
+
+                    const float k =
+                        static_cast<float>(row[kd_all + kh * dk + d]);
+                    buf[d] = k;
+                    red[d] = static_cast<float>(bf16(k * k));
+                    it.barrier(sycl::access::fence_space::local_space);
+                    for (int off = wg / 2; off > 0; off >>= 1)
+                    {
+                        if (d < off)
+                        {
+                            red[d] += red[d + off];
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+                    }
+                    const bf16 ksum(red[0]);
+                    const bf16 keps(static_cast<float>(ksum) + 1.0e-6f);
+                    const bf16 krn(1.0f /
+                                   sycl::sqrt(static_cast<float>(keps)));
+                    KN[(t * nkh + kh) * dk + d] = static_cast<float>(
+                        bf16(buf[d] * static_cast<float>(krn)));
+                });
+        });
+    }
+
+    // RPL = dk / kSG state rows per lane, CPW columns (subgroups) per group.
+    template <int RPL, int CPW>
+    void gdn_scan_cols(int dev, const bf16 *QKV, const bf16 *B, const bf16 *A,
+                       const float *AL, const float *DT, const float *QN,
+                       const float *KN, float *State, float *Raw, int64_t T,
+                       int nkh, int nvh, int dk, int dv)
+    {
+        const int64_t kd_all = static_cast<int64_t>(nkh) * dk;
+        const int64_t vd_all = static_cast<int64_t>(nvh) * dv;
+        const int repeat = nvh / nkh;
+        const int wg = CPW * kSG;
+        const int blocks = dv / CPW;  // column blocks per value head
+        const int64_t cells = static_cast<int64_t>(dk) * dv;
+        qs_[dev].submit([&](sycl::handler &h) {
+            h.parallel_for(
+                sycl::nd_range<1>(static_cast<int64_t>(nvh) * blocks * wg, wg),
+                [=](sycl::nd_item<1> it)
+                    [[sycl::reqd_sub_group_size(kSG)]] {
+                        const sycl::sub_group sg = it.get_sub_group();
+                        const int64_t gid = it.get_group(0);
+                        const int vh = static_cast<int>(gid / blocks);
+                        const int blk = static_cast<int>(gid % blocks);
+                        const int tid = static_cast<int>(it.get_local_id(0));
+                        const int lane = tid % kSG;
+                        const int d = blk * CPW + tid / kSG;
+                        const int kh = vh / repeat;
+
+                        float *st = State + static_cast<int64_t>(vh) * cells +
+                                    static_cast<int64_t>(d) * dk;
+                        float s[RPL];
+#pragma unroll
+                        for (int r = 0; r < RPL; ++r)
+                        {
+                            s[r] = st[r * kSG + lane];
+                        }
+
+                        for (int64_t t = 0; t < T; ++t)
+                        {
+                            const float *qn = QN + (t * nkh + kh) * dk;
+                            const float *kn = KN + (t * nkh + kh) * dk;
+                            const float bv = static_cast<float>(
+                                B[t * static_cast<int64_t>(nvh) + vh]);
+                            const float beta = static_cast<float>(
+                                bf16(1.0f / (1.0f + sycl::exp(-bv))));
+                            const float av =
+                                static_cast<float>(
+                                    A[t * static_cast<int64_t>(nvh) + vh]) +
+                                DT[vh];
+                            const float softplus =
+                                av > 20.0f ? av
+                                           : sycl::log(1.0f + sycl::exp(av));
+                            const float decay =
+                                sycl::exp(-sycl::exp(AL[vh]) * softplus);
+
+                            float acc = 0.0f;
+#pragma unroll
+                            for (int r = 0; r < RPL; ++r)
+                            {
+                                s[r] *= decay;
+                                acc = sycl::fma(kn[r * kSG + lane], s[r], acc);
+                            }
+                            const float pred = sg_sum(sg, acc);
+
+                            const bf16 *row = QKV + t * (2 * kd_all + vd_all);
+                            const float vv = static_cast<float>(
+                                row[2 * kd_all +
+                                    static_cast<int64_t>(vh) * dv + d]);
+                            const float delta = (vv - pred) * beta;
+
+                            float ao = 0.0f;
+#pragma unroll
+                            for (int r = 0; r < RPL; ++r)
+                            {
+                                s[r] = sycl::fma(kn[r * kSG + lane], delta,
+                                                 s[r]);
+                                ao = sycl::fma(qn[r * kSG + lane], s[r], ao);
+                            }
+                            const float ov = sg_sum(sg, ao);
+                            if (lane == 0)
+                            {
+                                Raw[(t * static_cast<int64_t>(nvh) + vh) * dv +
+                                    d] = static_cast<float>(bf16(ov));
+                            }
+                        }
+
+#pragma unroll
+                        for (int r = 0; r < RPL; ++r)
+                        {
+                            st[r * kSG + lane] = s[r];
+                        }
+                    });
+        });
+    }
+
+    void gdn_out_norm(int dev, const float *Raw, const bf16 *Z,
+                      const float *NW, bf16 *Out, int64_t T, int nvh, int dv,
+                      float eps)
+    {
+        const int wg = dv;
+        qs_[dev].submit([&](sycl::handler &h) {
+            sycl::local_accessor<float, 1> red(wg, h);
+            h.parallel_for(
+                sycl::nd_range<1>(T * static_cast<int64_t>(nvh) * wg, wg),
+                [=](sycl::nd_item<1> it) {
+                    const int64_t gid = it.get_group(0);
+                    const int d = static_cast<int>(it.get_local_id(0));
+                    const int64_t base = gid * dv;
+                    const float o = Raw[base + d];
+                    red[d] = o * o;
+                    it.barrier(sycl::access::fence_space::local_space);
+                    for (int off = wg / 2; off > 0; off >>= 1)
+                    {
+                        if (d < off)
+                        {
+                            red[d] += red[d + off];
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+                    }
+                    const float rn =
+                        1.0f /
+                        sycl::sqrt(red[0] / static_cast<float>(dv) + eps);
+                    const float zv = static_cast<float>(Z[base + d]);
+                    const float zg = zv / (1.0f + sycl::exp(-zv));
+                    const bf16 xh(o * rn);
+                    const bf16 weighted(static_cast<float>(xh) * NW[d]);
+                    Out[base + d] =
+                        bf16(static_cast<float>(weighted) * zg);
+                });
+        });
+    }
+
     // Recurrent Gated DeltaNet scan with the head state staged in SLM.
     //
     // gdn_recurrent_global() below is the reference shape: the [dk, dv] state
@@ -5377,10 +5618,14 @@ kernel void flash_partial(
     //     active lanes (work-group size is LPD * dv).
     //
     // Determinism: every reduction order is fixed by (dk, dv, LPD) alone --
-    // never by T, by the token, by the device count, or by the launch -- so a
-    // T-token call stays bitwise equal to T single-token calls. That equality
-    // is what lets the engine split a prompt's final token onto the decode
-    // path. LPD == 1 reproduces the reference order exactly (the norm trees are
+    // never by T, by the token, by the device count, or by the launch -- so
+    // THIS KERNEL is chunk-invariant: feeding it T tokens equals feeding it one
+    // token T times, bitwise. (The MODEL is not, and never was: the matmul
+    // tiers dispatch on T, which is exactly why the engine routes a prompt's
+    // final token through the T==1 decode path. With --no-flash-prefill, which
+    // removes that dispatch, the whole forward becomes chunk-invariant and the
+    // property is directly observable.)
+    // LPD == 1 reproduces the reference order exactly (the norm trees are
     // unaffected for any LPD: with WG >= dk, dv every lane holds at most one
     // term and the extra lanes contribute exact zeros). LPD > 1 sums each
     // j-range as LPD interleaved partials joined by a fixed binary tree, which
@@ -5594,6 +5839,58 @@ kernel void flash_partial(
         if (nvh < 1 || nkh < 1 || nvh % nkh || dk < 1 || dv < 1)
         {
             throw std::runtime_error("gdn_recurrent: invalid head geometry");
+        }
+        // Column-parallel tier. Needs the state column to shard evenly over a
+        // subgroup and the columns to shard evenly over the group's subgroups.
+        if (gdn_tier_ == 2 && dk % kSG == 0 && dv % kGdnCols == 0 &&
+            dk / kSG >= 1 && dk / kSG <= 8)
+        {
+            const int64_t qk = T * static_cast<int64_t>(nkh) * dk * 4;
+            const int64_t raw = T * static_cast<int64_t>(nvh) * dv * 4;
+            if (gdn_qn_.size() < devs_.size())
+            {
+                gdn_qn_.resize(devs_.size());
+                gdn_kn_.resize(devs_.size());
+                gdn_raw_.resize(devs_.size());
+            }
+            const size_t sd = static_cast<size_t>(dev);
+            ensure_bytes(dev, gdn_qn_[sd], qk);
+            ensure_bytes(dev, gdn_kn_[sd], qk);
+            ensure_bytes(dev, gdn_raw_[sd], raw);
+            const bf16 *QKV = as_bf16(qkv_bf16);
+            float *QN = as_f32m(gdn_qn_[sd]);
+            float *KN = as_f32m(gdn_kn_[sd]);
+            float *RAW = as_f32m(gdn_raw_[sd]);
+            gdn_prep_qk(dev, QKV, QN, KN, T, nkh, nvh, dk, dv);
+            const bf16 *Bb = as_bf16(beta_bf16);
+            const bf16 *Ab = as_bf16(a_bf16);
+            const float *AL = as_f32(A_log_f32);
+            const float *DT = as_f32(dt_bias_f32);
+            float *St = as_f32m(state_f32);
+            switch (dk / kSG)
+            {
+            case 1:
+                gdn_scan_cols<1, kGdnCols>(dev, QKV, Bb, Ab, AL, DT, QN, KN,
+                                           St, RAW, T, nkh, nvh, dk, dv);
+                break;
+            case 2:
+                gdn_scan_cols<2, kGdnCols>(dev, QKV, Bb, Ab, AL, DT, QN, KN,
+                                           St, RAW, T, nkh, nvh, dk, dv);
+                break;
+            case 4:
+                gdn_scan_cols<4, kGdnCols>(dev, QKV, Bb, Ab, AL, DT, QN, KN,
+                                           St, RAW, T, nkh, nvh, dk, dv);
+                break;
+            case 8:
+                gdn_scan_cols<8, kGdnCols>(dev, QKV, Bb, Ab, AL, DT, QN, KN,
+                                           St, RAW, T, nkh, nvh, dk, dv);
+                break;
+            default:
+                throw std::runtime_error("gdn_recurrent: unreachable rows/lane");
+            }
+            gdn_out_norm(dev, RAW, as_bf16(z_bf16), as_f32(norm_f32),
+                         as_bf16m(out_bf16), T, nvh, dv, eps);
+            return;
         }
         // The SLM tier needs the whole head state resident, a power-of-two
         // work-group of LPD * dv the device can launch, and the "every lane
@@ -8107,7 +8404,9 @@ kernel void flash_partial(
     std::vector<Buf> q8_xq_, q8_xd_; // per-dev activation quants (MMVQ): i8 [T,D], f16 [T,D/32]
     bool mmvq_ = false;              // q8 decode-GEMV variant B (int8 dp4a)
     int flash_decode_ = 0;           // 0 off, 1 online split-K, 2 two-pass (within-band)
-    int gdn_lpd_ = 4;                // GDN scan lanes per output column (1|2|4|8)
+    int gdn_lpd_ = 4;                // SLM GDN scan lanes per output column (1|2|4|8)
+    int gdn_tier_ = 2;               // 0 device-memory reference, 1 SLM, 2 column-parallel
+    std::vector<Buf> gdn_qn_, gdn_kn_, gdn_raw_; // column-tier stage buffers
     std::vector<Buf> top2_;
     // Fused XMX flash attention (k=v global prefill): K'/V'^T key-slab
     // (bounded, ORACLE_FUSED_SLAB keys) + per-row (O, m, l) running state

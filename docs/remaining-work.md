@@ -14,13 +14,12 @@ second pass: the user asked for a head-to-head against `/home/muks/code/irun`
 and `/home/muks/qwen35-f64-oracle`, both of which were built and run here.
 The result is [docs/comparison.md](comparison.md).
 
-Still not inspected or run: a llama.cpp checkout. The llama.cpp figures quoted
-in the comparison come from evidence already on this box
-(`notes/llamacpp_setup.md` for CPU, `/home/muks/Running-Qwen3.6-MTP-27B-on-two-B70s.md`
-for the SYCL B70 runbook). `tools/bench.sh` still accepts externally supplied
-`--llama-pp`/`--llama-tg` numbers without discovering another installation.
-Re-running llama.cpp SYCL on the exact same token stream is the one remaining
-gap in that comparison.
+llama.cpp was then also built and run here, at `/home/muks/llama.cpp`
+@`571d0d540`, to close the last gap in that comparison — and reading its SYCL
+Gated DeltaNet kernel is what produced the column-parallel scan. `tools/bench.sh`
+still accepts externally supplied `--llama-pp`/`--llama-tg` numbers without
+discovering another installation, and `tools/llamacpp_bench.py` drives the
+llama.cpp side explicitly.
 
 ## Current environment
 
@@ -108,10 +107,11 @@ Measured short-context serving baselines:
 | 35B-A3B Q8, 2 GPU, T=23 | 221.1 tok/s | 77.0 tok/s | — |
 | 35B-A3B Q8 MTP k=4 | 213.1 tok/s | 73.0 tok/s | 75.0% |
 
-The length-matched 27B BF16 T=91 row is 312.4 prefill / 16.9 decode tok/s.
-Against the CPU llama.cpp numbers already recorded in this repository
-(70.52/1.20), that is 4.43×/14.09×. This is explicitly GPU versus CPU; there
-is no measured llama.cpp SYCL comparison yet.
+Those short real-chat rows predate the Gated DeltaNet scan rewrites and are
+dominated by fixed per-request cost; they are kept only because the MTP and
+35B-A3B configurations have not been re-measured since. The batch-shaped
+numbers that are current, and the measured llama.cpp SYCL comparison, are in
+[docs/comparison.md](comparison.md).
 
 Current recommended modes:
 
@@ -146,22 +146,26 @@ produces on every follow-up turn of a long conversation. Fixed by
 which takes those surfaces to their bounded ceilings before sealing. This is
 the strongest argument yet for keeping seal mode 2 on by default.
 
-**27B BF16, two cards, 96,000 real tokens — passes.** 146.8 s end to end
-(654 tok/s averaged over the whole ingest), 4/4 needles recovered from ~19K,
-~38K, ~58K and ~77K, seal mode 2 armed throughout, 1.62 / 2.85 GiB free at the
-end. The depth curves are the useful part:
+**27B BF16, two cards, 96,000 real tokens — passes.** 104.6 s end to end
+(918 tok/s averaged over the whole ingest), 4/4 needles recovered from ~19K,
+~38K, ~58K and ~77K, seal mode 2 armed throughout, 1.60 / 2.83 GiB free at the
+end. Re-run after the column-parallel scan landed; it recovered the same four
+passcodes as the pre-rewrite run. The depth curves are the useful part:
 
 | depth | per-chunk prefill | decode |
 |---:|---:|---:|
-| ~8K | 922 tok/s | 16.75 tok/s |
-| ~33K | 757 tok/s | 15.72 tok/s |
-| ~66K | 572 tok/s | 13.45 tok/s |
-| ~96K | 462 tok/s | 11.33 tok/s |
+| ~8K | 1567 tok/s | 17.03 tok/s |
+| ~33K | 1137 tok/s | 15.71 tok/s |
+| ~66K | 763 tok/s | 13.45 tok/s |
+| ~96K | 562 tok/s | 11.28 tok/s |
 
-Both fall by roughly a third from 8K to 96K, which is the full-attention
-O(N²) term arriving — the Gated DeltaNet state is O(1) in depth, so this is
-attention, not the scan. That is the measurement the "depth-sensitive
-attention" item below was waiting on.
+Prefill falls 2.8x and decode a third from 8K to 96K, which is the
+full-attention O(N²) term arriving — the Gated DeltaNet state is O(1) in
+depth, so this is attention, not the scan. Prefill's slope got steeper with
+the column-parallel scan for the obvious reason: the depth-independent part of
+the work got much cheaper, so the depth-dependent part now dominates sooner.
+That is the measurement the "depth-sensitive attention" item below was waiting
+on.
 
 Still to run: 27B BF16 MTP near 81K, 27B Q8 one-card near 16K, 27B Q8 two-card
 near 262K, and 35B-A3B Q8 near 262K. Do not describe 262K as fully
@@ -178,11 +182,11 @@ rebuilt here with the runbook's own flags and driven through `llama-server`'s
 `/completion`, which accepts a token-id array, so no tokenizer sits between
 the engines.
 
-This engine leads three of the four prefill/decode quadrants: Q8 prefill
-(743/920 vs 459/619), Q8 decode (26.6/29.2 vs 13.8/13.5) and BF16 decode
-against llama.cpp (16.4/17.4 vs 9.9/9.8). It does **not** lead BF16 prefill at
-the wider batch — llama.cpp does pp2048 at 1305 tok/s against our 1064, and
-its lead grows with batch size. `irun` still leads BF16 decode outright.
+This engine leads llama.cpp in all four prefill/decode quadrants: BF16 prefill
+(1562/1880 vs 910/1305), Q8 prefill (1046/1438 vs 459/619), BF16 decode
+(16.6/17.5 vs 9.9/9.8) and Q8 decode (26.8/29.6 vs 13.8/13.5). `irun` still
+leads BF16 decode outright (18.9 vs 17.5), the one number in the comparison
+that is not ours.
 
 Two build facts worth carrying forward: this llama.cpp revision refuses
 `-sm tensor` without flash attention, and with it a 27B BF16 prefill did not
@@ -224,40 +228,56 @@ return to their expected state after cancellation.
 
 ## Priority 1: performance
 
-### Prefill — the Gated DeltaNet scan was the whole story (fixed)
+### Prefill — the Gated DeltaNet scan was the whole story (fixed, twice)
 
 Phase attribution (`ORACLE_GPU_PROBE`, added this pass) put the recurrent scan
-at **81% of 27B BF16 pp2048** — everything else, including both matmul classes
-and the cross-card reduction, shared the remaining fifth. Rewriting it
-(SLM-resident head state plus cooperating lanes per output column) took BF16
-pp2048 from 454 to 1064 tok/s and pp512 from 409 to 971. See
-[docs/comparison.md](comparison.md) for the tier sweep, the oracle scores, and
-the determinism argument.
+at **81% of 27B BF16 pp2048**. Two rewrites took it to 24%, and BF16 pp2048
+from 454 to **1880 tok/s** — past llama.cpp's measured 1305 on the same token
+stream. [docs/comparison.md](comparison.md) has the tier sweep, the oracle
+scores and the determinism argument.
 
-It is not enough to take BF16 prefill, though: llama.cpp does the same shape
-at 1305 tok/s (measured, same token stream) against our 1064, and its margin
-widens with batch. Its BF16 path is a straight oneDNN/XMX GEMM over unpacked
-weights with no scan to amortize; ours pays for 48 recurrent layers. Closing
-that needs the chunked delta rule below, not more tuning of the sequential
-scan. Q8 prefill is the reverse — we are 1.5-1.6x ahead there, because
-llama.cpp's quantized prefill runs its own MMQ/dequant kernels.
+The second rewrite is the one that mattered, and the idea came from reading
+llama.cpp's own SYCL GDN kernel. Both engines run a *sequential* scan there —
+llama.cpp's has a `TODO: Add chunked kernel for even faster pre-fill` right
+above its launch — so the chunked delta rule was never the reason they were
+faster. The reason was the decomposition: they do not fuse the output RMSNorm
+into the scan, so a subgroup can own a single state column and hold it in
+registers, and their grid is `H x n_seqs x S_v/4` groups instead of one per
+head. Porting that shape took our launch from 24 work-groups to 768.
 
-Next levers on that kernel, in order of expected value:
+The chunked (matrix-form) delta rule is therefore still unexplored by anyone
+here, and is the next big step if prefill needs more: it replaces the scan
+with GEMMs the DPAS engines can eat, at the cost of a different algorithm and
+a full correctness campaign.
+
+Cheaper levers on the current kernel:
 
 - the two state passes per token are still separate read-modify-writes; fusing
   them needs the `decay` multiply folded into pass 2, which changes rounding;
-- `LPD=8` was only 3% faster than `LPD=4`, so the scan is no longer
-  latency-starved — the next real step is a chunked (matrix-form) delta rule,
-  which is a different algorithm and a full correctness campaign;
-- re-run the attribution after any of the above: the ranking has changed and
-  MLP and the cross-card reduction are now the next two costs.
+- `kGdnCols` (subgroups per work-group) is fixed at 4, copied from llama.cpp's
+  `num_warps`; it has not been swept on this hardware;
+- `gdn_prep_qk` and `gdn_out_norm` are two extra launches per GDN layer, which
+  is ~96 extra launches per decoded token. Decode did not regress (it
+  improved), but folding the gates into the prep kernel would cut it further.
+
+**The ranking has completely changed** — re-profile before optimizing
+anything here. At the new default, 27B BF16 T=2048 (baseline 1.128 s):
+
+| phase | share |
+|---|---:|
+| dense MLP | 41.5% |
+| cross-card reduction | 30.7% |
+| Gated DeltaNet scan | 24.3% |
+| GDN projections | 12.8% |
+
+The cross-card reduction at 30.7% is the interesting one: it is pure overhead
+from tensor parallelism, not model work, and it is now second on the list.
 
 ### Q8 prefill
 
-Q8 pp512 (743 tok/s) still trails BF16 (971) and llama.cpp's Q8 pp512 (818),
-because the large-T path dequantizes each matrix to BF16 scratch before
-oneDNN. That gap was hidden while the scan dominated; it is now the visible
-one. Profile:
+Q8 pp512/pp2048 (1046/1438 tok/s) is 2.3x llama.cpp's Q8 but still trails our
+own BF16 (1562/1880), because the large-T path dequantizes each matrix to BF16
+scratch before oneDNN. Profile:
 
 - dequantization traffic;
 - repeated dequantization of unchanged matrices across chunks;

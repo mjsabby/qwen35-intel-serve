@@ -217,10 +217,10 @@ Measured on 2× B70, oneDNN enabled, strict allocation sealing:
 
 | model/mode | prompt | prefill | decode | acceptance | free VRAM |
 |---|---:|---:|---:|---:|---:|
-| 27B BF16 plain | synthetic T=512 | 970.6 tok/s | 16.4 tok/s | — | 4.95 / 6.18 GiB |
-| 27B BF16 plain | synthetic T=2048 | 1064.0 tok/s | 17.4 tok/s | — | 4.95 / 6.18 GiB |
-| 27B Q8 plain | synthetic T=512 | 743.1 tok/s | 26.6 tok/s | — | 16.50 / 17.73 GiB |
-| 27B Q8 plain | synthetic T=2048 | 920.3 tok/s | 29.2 tok/s | — | 16.50 / 17.73 GiB |
+| 27B BF16 plain | synthetic T=512 | 1562.3 tok/s | 16.6 tok/s | — | 4.93 / 6.16 GiB |
+| 27B BF16 plain | synthetic T=2048 | 1880.3 tok/s | 17.5 tok/s | — | 4.93 / 6.16 GiB |
+| 27B Q8 plain | synthetic T=512 | 1045.9 tok/s | 26.8 tok/s | — | 16.48 / 17.71 GiB |
+| 27B Q8 plain | synthetic T=2048 | 1437.6 tok/s | 29.6 tok/s | — | 16.48 / 17.71 GiB |
 | 9B BF16, 1 GPU | synthetic T=128 | 717.2 tok/s | 30.2 tok/s | — | 13.45 GiB |
 | 27B Q8 plain, 1 GPU | real chat, T=18 | 31.4 tok/s | 17.5 tok/s | — | 2.77 GiB |
 | 27B BF16 plain | real chat, T=32 | 187.2 tok/s | 17.0 tok/s | — | 4.95 / 6.18 GiB |
@@ -238,12 +238,11 @@ scan rewrite and understate current prefill.
 
 [docs/comparison.md](docs/comparison.md) is the head-to-head against the two
 other B70 Qwen engines on this box and against llama.cpp's SYCL backend, all
-on identical token streams. Short version for 27B on two cards: this engine
-leads Q8 prefill (743/920 vs llama.cpp's 459/619) and decode in both dtypes
-(Q8 29.2 vs 13.5 tok/s), `irun` leads BF16 decode, and llama.cpp leads BF16
-prefill at the wider batch (1305 vs 1064 at pp2048). Optional
-`--llama-pp`/`--llama-tg` values print ratios without discovering another
-runtime; the CPU baseline is in
+on identical token streams. Short version for 27B on two cards: this engine is
+ahead of llama.cpp in every prefill/decode quadrant — 1.44–1.72x on BF16
+prefill, 2.3x on Q8 prefill, 1.7–2.2x on decode — and `irun` still leads BF16
+decode (18.9 vs 17.5 tok/s). Optional `--llama-pp`/`--llama-tg` values print
+ratios without discovering another runtime; the CPU baseline is in
 [notes/llamacpp_setup.md](notes/llamacpp_setup.md).
 
 Long-context ingestion, depth curves, and retrieval are a separate harness:

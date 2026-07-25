@@ -51,23 +51,40 @@ matrix separately.
 ### Gated DeltaNet scan
 
 Three of every four layers are linear-attention layers, so the recurrent scan
-runs three times as often as full attention and is the single largest prefill
-cost on this architecture. `gdn_scan_slm<LPD>` stages the whole `[dk, dv]`
-head state into SLM once per call and writes it back once, and gives each
-output column `LPD` cooperating lanes so the dependent fma chain is `dk/LPD`
-long instead of `dk`. The work-group is `LPD * dv` and `LPD` steps down on its
-own if a head geometry would exceed the device's work-group ceiling; a state
-too large for SLM falls back to `gdn_recurrent_global`, the device-memory
-reference the SLM path is checked against.
+runs three times as often as full attention and was the single largest prefill
+cost on this architecture — 81% of 27B BF16 pp2048 before the work below.
+There are three tiers, selected by `ORACLE_GPU_GDN_TIER`:
 
-Every reduction order in the scan is fixed by `(dk, dv, LPD)` and never by the
-token count, so a `T`-token call stays bitwise equal to `T` single-token
-calls. That is the property the split-final-token prefill relies on. `LPD > 1`
-sums each `j` range as interleaved partials joined by a fixed binary tree, so
-it is deterministic but not bit-identical to `LPD = 1`; it is refereed against
-the float64 oracle instead (`py/diff_gpu_oracle.py`). See
-[the cross-implementation comparison](comparison.md) for the tier sweep and
-the gates.
+| tier | shape | work-groups on a 27B at W=2 |
+|---:|---|---:|
+| 0 | device-memory reference, one work-group per value head | 24 |
+| 1 | `gdn_scan_slm<LPD>`: head state in SLM, `LPD` lanes per output column | 24 |
+| **2** | **`gdn_scan_cols`: one subgroup per state column, state in registers** | **768** |
+
+Tier 2 is the default. Tiers 0 and 1 are capped at one work-group per value
+head by the *fused output RMSNorm*, which reduces over all `dv` columns and so
+forces every column into the same group. Tier 2 splits that norm into its own
+kernel and the cap disappears: a subgroup owns one column, holds it in
+`dk/32` registers per lane, reduces with subgroup shuffles instead of SLM
+trees, and never moves the state during the token loop. The scan runs as three
+kernels — `gdn_prep_qk`, `gdn_scan_cols`, `gdn_out_norm` — in the order the
+fused kernel ran the same stages. It stores the state column-major, so a tier
+must stay fixed for a model's lifetime.
+
+Every reduction order in every tier is fixed by the head geometry and the tier
+parameters, never by the token count, so **each scan kernel is
+chunk-invariant**: `T` tokens in one call equals one token `T` times, bitwise.
+That is a per-kernel property, not a whole-model one — the matmul tiers *do*
+dispatch on `T`, which is why the engine routes a prompt's final token through
+the `T == 1` decode kernel. Running with `--no-flash-prefill` removes that
+dispatch and makes the whole forward chunk-invariant, which is how the scan's
+own invariance is checked.
+
+Tiers 1 (at `LPD > 1`) and 2 sum each `j` range as interleaved partials joined
+by a fixed tree, so they are deterministic but not bit-identical to tier 0;
+they are refereed against the float64 oracle instead
+(`py/diff_gpu_oracle.py`). See [the cross-implementation
+comparison](comparison.md) for the sweep and the gates.
 
 The hybrid stack stores K/V only for every fourth full-attention layer.
 Gated DeltaNet layers retain convolution history and recurrent matrix state,

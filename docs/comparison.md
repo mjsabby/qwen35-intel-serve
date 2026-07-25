@@ -72,46 +72,45 @@ Prefill (prompt tok/s):
 
 | engine | BF16 pp512 | BF16 pp2048 | Q8 pp512 | Q8 pp2048 |
 |---|---:|---:|---:|---:|
-| this repo, before the GDN scan work | 408.5 | 454.2 | 366.6 | 424.0 |
-| **this repo, after** | **970.6** | 1064.0 | **743.1** | **920.3** |
+| this repo, tier 0 (original scan) | 408.5 | 454.2 | 366.6 | 424.0 |
+| this repo, tier 1 (SLM scan) | 970.6 | 1064.0 | 743.1 | 920.3 |
+| **this repo, tier 2 (column-parallel, default)** | **1562.3** | **1880.3** | **1045.9** | **1437.6** |
 | qwen35-f64-oracle | 757.9 | 852.5 | 609.3 | 774.4 |
 | irun | 497.3 | 520.1 | n/a (BF16 only) | n/a |
-| llama.cpp SYCL | 910.4 | **1305.2** | 459.1 | 619.3 |
+| llama.cpp SYCL | 910.4 | 1305.2 | 459.1 | 619.3 |
 
 Decode (generated tok/s at that depth):
 
 | engine | BF16 @512 | BF16 @2048 | Q8 @512 | Q8 @2048 |
 |---|---:|---:|---:|---:|
-| this repo, before | 15.95 | 16.86 | 25.21 | 27.57 |
-| **this repo, after** | 16.40 | 17.38 | **26.60** | **29.24** |
+| this repo, tier 0 | 15.95 | 16.86 | 25.21 | 27.57 |
+| **this repo, tier 2 (default)** | 16.61 | 17.52 | **26.81** | **29.60** |
 | qwen35-f64-oracle | 14.1 | 12.0 | 21.4 | 16.8 |
 | irun | **19.0** | **18.9** | n/a | n/a |
 | llama.cpp SYCL | 9.94 | 9.81 | 13.77 | 13.51 |
 
-Reading the table:
+Against llama.cpp on the same token stream, this engine is ahead in all four
+prefill/decode quadrants:
 
-- **Decode is this repo's strongest axis.** Q8 at 29.2 tok/s is 2.16x
-  llama.cpp's Q8 and 1.74x the sibling branch at the same depth, and it holds
-  up with depth (26.6 -> 29.2 from 512 to 2048) where the sibling branch falls
-  21.4 -> 16.8. llama.cpp's decode is flat and low in both dtypes, well under
-  half its bandwidth roofline, as its own runbook says.
-- **irun still wins BF16 decode** (18.9 vs our 17.4). It is now far behind on
-  prefill: its Qwen prefill loops the decode kernels per token, which is why
-  it barely scales from 512 to 2048 (497 -> 520).
-- **Q8 prefill is ours by a wide margin** — 743/920 against llama.cpp's
-  459/619. llama.cpp's quantized prefill runs its MMQ/dequant kernels and pays
-  for it; this engine dequantizes to a BF16 scratch and keeps most of the BF16
-  GEMM speed.
-- **BF16 prefill is llama.cpp's.** We take pp512 (971 vs 910), but it wins
-  pp2048 outright: **1305 vs our 1064**, and its lead grows with batch — a
-  clean oneDNN/XMX GEMM over a pure BF16 weight path is very hard to beat on
-  the widest shapes. This is the one axis where the scan rewrite closed the
-  gap but did not pass it, and it is the honest headline: this engine leads
-  three of the four prefill/decode quadrants, not all four.
+| | BF16 pp512 | BF16 pp2048 | BF16 tg | Q8 pp512 | Q8 pp2048 | Q8 tg |
+|---|---:|---:|---:|---:|---:|---:|
+| ratio vs llama.cpp | 1.72x | 1.44x | 1.67-1.79x | 2.28x | 2.32x | 1.95-2.19x |
 
-Decode moved slightly too (Q8 27.6 -> 29.2 at depth 2048). The scan is on the
-decode path as well, at T=1, where the SLM staging still removes the
-device-memory round trip for the state.
+- **Q8 is a rout in both directions.** llama.cpp's quantized prefill runs its
+  MMQ/dequant kernels; this engine dequantizes to a BF16 scratch and keeps
+  most of the BF16 GEMM speed, so Q8 prefill is 2.3x theirs while Q8 decode is
+  ~2.1x.
+- **BF16 prefill flipped.** It was llama.cpp's by 1305 to 1064 before the
+  column-parallel scan; it is now ours by 1880 to 1305. Their BF16 GEMM is
+  still excellent — the difference is that their recurrent scan and ours were
+  both the bottleneck, and ours is now 4x faster than it was.
+- **irun still wins BF16 decode** (18.9 vs our 17.5), the one number in this
+  document that is not ours. It is far behind on prefill: its Qwen prefill
+  loops the decode kernels per token, so it barely scales from 512 to 2048
+  (497 -> 520).
+- Decode moved a little too (Q8 27.6 -> 29.6 at depth 2048): the scan is on
+  the decode path as well, at T=1, where the column tier turns one 24-group
+  launch into a 768-group one.
 
 ## Where our prefill time went
 
@@ -138,31 +137,64 @@ as often as attention does, and the old kernel gave it one work-group per
 value head — 24 work-groups of 128 useful lanes for 20 Xe cores — walking a
 128x128 f32 state in device memory twice per token as a dependent fma chain.
 
-## The fix
+After both rewrites the ranking is completely different (same probe, 27B
+BF16, T=2048, baseline now 1.128 s):
 
-`gdn_scan_slm<LPD>` in `src/gpu/sycl_backend.cpp`:
+| phase skipped | pp tok/s | time attributed | share |
+|---|---:|---:|---:|
+| dense MLP | 3103.4 | 0.468 s | **41.5%** |
+| cross-card reduction | 2620.2 | 0.347 s | 30.7% |
+| Gated DeltaNet scan | 2399.4 | 0.275 s | 24.3% |
+| GDN projections | 2081.4 | 0.144 s | 12.8% |
 
-1. the head's whole `[dk, dv]` state is staged into SLM once per call and
-   written back once, so per-token traffic never leaves the Xe core;
-2. `LPD` lanes cooperate on each output column, so the dependent chain is
-   `dk/LPD` long and the work-group carries `LPD x` more active lanes
-   (work-group size is `LPD * dv`).
+The scan went 1.111 s -> 0.275 s (4.0x) and is no longer the top cost. What
+is left is mostly real work: the FFN GEMMs and the two-card reduction. The
+next prefill lever is the reduction, not the scan.
 
-Measured on 27B BF16, two cards, pp2048, selected with `ORACLE_GPU_GDN_LPD`:
+## The fix, in two rounds
 
-| tier | pp2048 tok/s | vs reference | vs f64 oracle (mean/max abs, 0.8B T=20) | top-5 |
+**Round 1 — `gdn_scan_slm<LPD>` (tier 1).** Stage the head's whole `[dk, dv]`
+state into SLM once per call and write it back once, and let `LPD` lanes
+cooperate on each output column so the dependent chain is `dk/LPD` long. Sweep
+on 27B BF16 pp2048, `ORACLE_GPU_GDN_LPD`:
+
+| LPD | pp2048 tok/s | vs reference | vs f64 oracle (mean/max abs, 0.8B T=20) | top-5 |
 |---|---:|---:|---|---:|
 | 0 — device-memory reference | 450.2 | 1.00x | 0.0213 / 0.3182 | 97% |
 | 1 — SLM, reference order | 731.6 | 1.63x | 0.0213 / 0.3182 (**bitwise identical**) | 97% |
 | 2 | 909.1 | 2.02x | 0.0224 / 0.2645 | 100% |
-| **4 — default** | **1048.7** | **2.33x** | 0.0218 / **0.2058** | **100%** |
+| 4 | 1048.7 | 2.33x | 0.0218 / 0.2058 | 100% |
 | 8 | 1083.4 | 2.41x | 0.0222 / 0.1951 | 99% |
 
-Tier 4 is the default: it takes 97% of tier 8's prefill with half the
-work-group and the shortest reduction tree of the cooperative tiers, and it
-was the only tier to hold both a 100% top-5 overlap and a lower mean drift
-than tier 8. Tier 0 stays reachable as the reference the SLM path is checked
-against; tier 1 stays reachable as the bitwise-identical option.
+That plateaued around 2.4x, and the reason it plateaued is structural: **the
+fused output RMSNorm reduces over all `dv` columns**, so every column has to
+live in the same work-group, and the card is stuck at `nvh` work-groups — 24
+on a 27B at W=2 — however well the lanes inside them cooperate.
+
+**Round 2 — `gdn_scan_cols` (tier 2, the default).** Reading llama.cpp's own
+SYCL GDN kernel made the shape obvious: it does not fuse the norm, so it can
+give **one subgroup to one state column**, hold the column in registers, and
+reduce with subgroup shuffles. Its launch is `H x n_seqs x S_v/4` groups of
+4 warps. Ported that decomposition:
+
+1. `gdn_prep_qk` — q/k l2 normalization, per `(t, k-head)`;
+2. `gdn_scan_cols` — one subgroup per `(v-head, column)`, the column held in
+   `dk/32` registers per lane, both per-token dot products as subgroup
+   shuffle trees, state read once at entry and written once at exit;
+3. `gdn_out_norm` — the RMSNorm, norm weight and z gate, per `(t, v-head)`.
+
+Work-groups on that same 27B: **24 -> 768**. Result on 27B BF16 two cards:
+
+| tier | pp512 | pp2048 | vs f64 oracle (mean/max abs) | argmax |
+|---|---:|---:|---|---:|
+| 0 — reference | 408.5 | 454.2 | 0.0213 / 0.3182 | 19/20 |
+| 1 — SLM, LPD=4 | 970.6 | 1064.0 | 0.0218 / 0.2058 | 19/20 |
+| **2 — column-parallel** | **1562.3** | **1880.3** | 0.0221 / 0.2053 | 19/20 |
+
+The scan itself went from 1.111 s to 0.275 s of the pp2048 forward. Tier 0
+stays reachable as the reference, tier 1 as the bitwise-identical-at-LPD=1
+option; the column tier stores the state column-major, so a tier must stay
+fixed for a model's lifetime.
 
 ### Why the reordering is safe
 
@@ -171,12 +203,18 @@ tree changes the summation order, so tiers above 1 are not bitwise equal to
 the old build. Three properties do hold, and they are the ones the engine
 depends on:
 
-- **Determinism.** Every reduction order is fixed by `(dk, dv, LPD)` alone —
-  never by `T`, the token, the device count, or the launch.
-- **Prefill/decode equivalence.** Because nothing in the lane mapping depends
-  on `T`, a `T`-token call stays bitwise equal to `T` single-token calls. That
-  is what lets the engine split a prompt's final token onto the decode path
-  (invariant 1 in `remaining-work.md`), and MTP verification inherits it.
+- **Determinism.** Every reduction order is fixed by the head geometry and the
+  tier parameters alone — never by `T`, the token, the device count, or the
+  launch. Rerun-vs-rerun is bitwise identical.
+- **Chunk invariance of the scan.** Because nothing in the lane mapping
+  depends on `T`, feeding a scan kernel `T` tokens equals feeding it one token
+  `T` times, bitwise. This is a property of the *kernel*, not of the model:
+  the matmul tiers do dispatch on `T`, which is exactly why the engine routes
+  a prompt's final token through the `T == 1` decode kernel. Measured with
+  `flash_prefill=False` (which removes that dispatch), a 25-token prompt fed
+  as 1 call, as 25 calls, and as ragged 3/4/1/5/rest chunks gives bitwise
+  identical logits on all three tiers; with the DPAS tier armed all three
+  differ by the same ~0.13, tier 0 included.
 - **Accuracy.** Against the float64 CPU oracle the cooperative tiers are not
   worse — they are slightly *better* on max abs error, which is the expected
   result of replacing a 128-long serial fma chain with blocked partials.
@@ -188,20 +226,25 @@ Qwen3.5-0.8B, 64 greedy steps from the same prompt:
 
 | comparison | identical tokens |
 |---|---:|
-| tier 1 vs tier 0 (reference) | 64/64 (bitwise logits) |
-| tier 4 vs tier 0 | 63/64 |
-| tier 4, one card vs two cards | 64/64 |
-| tier 4, rerun vs rerun | 64/64 (bitwise logits) |
+| tier 1 at `LPD=1` vs tier 0 (reference) | 64/64 (bitwise logits) |
+| tier 1 at `LPD=4` vs tier 0 | 63/64 |
+| tier 2 (default) vs tier 0 | 63/64 |
+| tier 2, rerun vs rerun | 64/64 (bitwise logits) |
+| tier 1 at `LPD=4`, one card vs two cards | 64/64 |
+| tier 2, one card vs two cards | 63/64 |
 
-The single flip is a near-tie (margin ~0.1 logit) resolved differently by the
-two summation orders, not a quality regression — the f64 oracle scores tier 4
-at least as close to the truth as tier 0. This is the same contract the repo
-already ships under for `--flash-prefill` and the oneDNN tier: deterministic
-and oracle-refereed, not bit-identical to the hand kernels. Pin
-`ORACLE_GPU_GDN_LPD=1` to keep 1.63x of the speedup with the reference bits,
-which was verified byte-for-byte against tier 0 on Qwen3.5-0.8B and pins the
-whole rewrite (SLM staging plus loop restructure) independently of the
-reordering question.
+Every difference is the *same* near-tie (margin ~0.1 logit) resolved
+differently by different summation orders, not a quality regression — the f64
+oracle scores both reordered tiers at least as close to the truth as tier 0,
+and argmax agreement with the oracle is 19/20 for all of them including tier
+0 itself. This is the contract the repo already ships under for
+`--flash-prefill` and the oneDNN tier: deterministic and oracle-refereed, not
+bit-identical to the hand kernels. `ORACLE_GPU_GDN_LPD=1` selects the SLM tier
+in the reference order, which keeps 1.63x of the speedup with the reference
+bits and was verified byte-for-byte against tier 0 — that gate pins the SLM
+rewrite (staging plus loop restructure) independently of the reordering
+question, and the column tier is then gated against the oracle rather than
+against those bits.
 
 ## Reproducing
 
@@ -210,14 +253,21 @@ reordering question.
 ORACLE_GPU_PROBE=skip_gdn_scan ./tools/bench.sh \
   --model Qwen/Qwen3.6-27B --gpus 2 --prompt-tokens 2048 --decode 8 --repeats 2
 
-# tier sweep
-for lpd in 0 1 2 4 8; do ORACLE_GPU_GDN_LPD=$lpd ./tools/bench.sh \
+# scan tiers: 0 reference, 1 SLM, 2 column-parallel (default)
+for t in 0 1 2; do ORACLE_GPU_GDN_TIER=$t ./tools/bench.sh \
+  --model Qwen/Qwen3.6-27B --gpus 2 --prompt-tokens 512,2048 --decode 32 --repeats 3; done
+
+# the SLM tier's lanes-per-column sweep (pinning LPD selects tier 1)
+for lpd in 1 2 4 8; do ORACLE_GPU_GDN_LPD=$lpd ./tools/bench.sh \
   --model Qwen/Qwen3.6-27B --gpus 2 --prompt-tokens 2048 --decode 16 --repeats 2; done
 
-# tier 1 == tier 0, bitwise
+# LPD=1 == the reference kernel, bitwise
 for lpd in 0 1; do ORACLE_GPU_GDN_LPD=$lpd ./build-gpu/qwen-gpu logits \
   --model Qwen/Qwen3.5-0.8B --tokens "$IDS" --gpus 1 --all-positions --out lpd$lpd.npy; done
 cmp lpd0.npy lpd1.npy
+
+# chunk-invariance of the scan (needs the T-dispatching matmul tier off)
+#   Engine(..., flash_prefill=False): 1 call vs T calls vs ragged chunks
 
 # any tier against the float64 oracle
 ./build/qwen35-oracle --model Qwen/Qwen3.5-0.8B --ids "$IDS" --out oracle_dir

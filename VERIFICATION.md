@@ -77,21 +77,42 @@ per-chunk prefill runs 922 → 462 tok/s and decode 16.75 → 11.33 tok/s betwee
 
 ### Gated DeltaNet scan tiers
 
-The recurrent scan was rewritten to keep the head state in SLM and to let
-`LPD` lanes cooperate per output column. Every reduction order in the kernel
-is fixed by `(dk, dv, LPD)` and never by the token count, so a `T`-token call
-stays bitwise equal to `T` single-token calls — the property the
-split-final-token prefill and MTP verification both rest on. Gates, on
-Qwen3.5-0.8B unless noted:
+The recurrent scan has three tiers (`ORACLE_GPU_GDN_TIER`): 0 the
+device-memory reference, 1 the SLM-resident scan with `LPD` cooperating lanes
+per output column, 2 (default) the column-parallel scan — one subgroup per
+state column, state in registers, output norm split into its own kernel.
+
+Every reduction order in every tier is fixed by the head geometry and the tier
+parameters, never by the token count, so **each scan kernel is
+chunk-invariant**: `T` tokens in one call equals one token `T` times, bitwise.
+This is a per-kernel property. The *model* is not chunk-invariant and never
+was — the matmul tiers dispatch on `T`, which is precisely why the engine
+routes a prompt's final token through the `T == 1` decode kernel. Measured
+directly: with `flash_prefill=False`, which removes that dispatch, a 25-token
+prompt fed as one call, as 25 single-token calls, and as ragged 3/4/1/5/rest
+chunks produced **bitwise identical** final logits on all three tiers; with the
+DPAS tier armed all three differ by the same ~0.13 max, tier 0 included.
+
+Gates, on Qwen3.5-0.8B unless noted:
 
 | gate | result |
 |---|---|
-| `LPD=1` vs the device-memory reference, all-positions logits | **bitwise identical** |
-| `LPD=4` (default) rerun vs rerun | **bitwise identical** |
-| `LPD=4` one card vs two cards, 64 greedy tokens | 64/64 identical |
-| `LPD=4` vs reference, 64 greedy tokens | 63/64 (one near-tie flips) |
-| `LPD ∈ {0,1,2,4,8}` vs the f64 oracle | mean abs 0.021–0.022, argmax 19/20 for every tier; max abs *falls* from 0.318 (reference) to 0.206 (LPD=4) |
-| 27B BF16 two-card pp2048 | 450 → 1049 tok/s across the tier sweep |
+| tier 1 `LPD=1` vs the tier-0 reference, all-positions logits | **bitwise identical** |
+| every tier, chunk-invariance with the DPAS matmul tier off | **bitwise identical** (1 call vs 25 calls vs ragged) |
+| tier 2 (default) rerun vs rerun | **bitwise identical** |
+| tier 1 `LPD=4` rerun vs rerun | **bitwise identical** |
+| tier 2 one card vs two cards, 64 greedy tokens | 63/64 |
+| tier 1 `LPD=4` one card vs two cards, 64 greedy tokens | 64/64 |
+| tier 2 vs reference, 64 greedy tokens | 63/64 (one near-tie flips) |
+| tier 1 `LPD=4` vs reference, 64 greedy tokens | 63/64 (same near-tie) |
+| every tier vs the f64 oracle | mean abs 0.021–0.022, argmax 19/20 for all; max abs *falls* from 0.318 (reference) to 0.206 (tier 1 LPD=4) and 0.205 (tier 2) |
+| 27B BF16 two-card pp2048 | 450 (tier 0) → 1049 (tier 1) → **1818** (tier 2) tok/s |
+
+The greedy differences are all the same near-tie at ~0.1 logit margin, which
+the reordered summations resolve differently. They are not a quality
+regression: against the f64 oracle the reordered tiers are at least as close
+to the truth as the reference, and argmax agreement with it is 19/20 for every
+tier including tier 0.
 
 `LPD > 1` is deterministic but not bit-identical to the reference, the same
 contract `--flash-prefill` and the oneDNN tier already ship under.
