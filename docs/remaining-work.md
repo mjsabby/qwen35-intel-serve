@@ -336,9 +336,47 @@ approximately the whole remaining 3%. Both engines now run oneDNN for every
 matmul, so closing it means beating oneDNN at these shapes, or changing the
 shapes. Concretely still open:
 
-- the two GEMM buckets are 4-5pp off oneDNN's best on the same primitives;
-  worth checking whether the weight layout we hand oneDNN (a `[D,O]` view with
-  strides `{1,D}`) costs a reorder that irun's identical-looking call avoids;
+- **fuse `gdn_qkv` + `gdn_z` into one matmul.** They read the same input
+  (`s.xn`) and are stored as two matrices, so they issue as two calls; the
+  dense MLP's `gate_up` is already one concatenated matrix issued through
+  `mm_split`, which is exactly why MLP measures 90% and GDN projections 78%.
+  Concatenate the two weights at upload and give `gdn_raw`/`gdn_z` adjacent
+  views of one buffer, the way irun's `qkvz` already is. Touches
+  `upload_all`, `allocate_scratch` and `forward_core`; no numerics change
+  (element-wise identical, one GEMM instead of two over disjoint output
+  columns).
+
+  Everything else on this axis has been measured and ruled out. On the real
+  decode shapes, cold weights, one card:
+
+  | | ms | % of 594 GB/s roofline |
+  |---|---:|---:|
+  | oneDNN GEMV in isolation, 48 cold matmuls | 4.414 | 96.0% |
+  | two separate matmuls (qkv + z) | 7.161 | 94.7% |
+  | **one fused matmul [5120 -> 8192]** | **6.919** | **98.0%** |
+  | two separate, other kernels interleaved | 7.540 | 89.9% |
+  | **one fused, other kernels interleaved** | **7.143** | **94.9%** |
+
+  So the primitive itself is already at 96-98% and has nothing left in it.
+  What costs is (a) splitting one weight stream into two calls, -3.4pp, and
+  (b) putting other kernels between matmuls, -5pp. Fusing recovers about 5%
+  of this block, worth roughly 0.7-1% end to end.
+
+  Also ruled out by direct measurement, do not re-investigate: the destination
+  dtype (`f32` vs `bf16`) makes no difference; `tag::ab` versus explicit
+  strides makes no difference; and per-call `dnnl::memory` construction plus
+  the `std::map<std::vector<int64_t>>` lookup costs nothing measurable
+  (3.70 us/call either way, identical to rebinding a cached memory object with
+  `set_data_handle`).
+
+  One caution for anyone re-running these: fill weight buffers with
+  incompressible data. A zero-filled 52 MiB matrix measured 1636 GB/s, which
+  is 2.75x the card's actual bandwidth -- the memory system compresses it and
+  the benchmark then measures compression.
+
+- the `out` projection is unavoidably separated from the other three by the
+  scan, so it pays the -5pp interleaving penalty no matter what; the only way
+  to avoid that is to overlap it with something, which batch-1 has none of;
 - per-launch overhead: the column-parallel scan added two launches per GDN
   layer, roughly 96 more per decoded token. Folding the gates into
   `gdn_prep_qk` would give them back;
