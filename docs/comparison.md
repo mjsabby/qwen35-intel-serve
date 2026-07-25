@@ -74,7 +74,7 @@ Prefill (prompt tok/s):
 |---|---:|---:|---:|---:|
 | this repo, tier 0 (original scan) | 408.5 | 454.2 | 366.6 | 424.0 |
 | this repo, tier 1 (SLM scan) | 970.6 | 1064.0 | 743.1 | 920.3 |
-| **this repo, tier 2 + fused reduce (default)** | **1578.9** | **1923.8** | **1045.5** | **1453.8** |
+| **this repo, current default** | **1576.9** | **1907.9** | **1050.0** | **1459.6** |
 | qwen35-f64-oracle | 757.9 | 852.5 | 609.3 | 774.4 |
 | irun | 497.3 | 520.1 | n/a (BF16 only) | n/a |
 | llama.cpp SYCL | 910.4 | 1305.2 | 459.1 | 619.3 |
@@ -84,7 +84,7 @@ Decode (generated tok/s at that depth):
 | engine | BF16 @512 | BF16 @2048 | Q8 @512 | Q8 @2048 |
 |---|---:|---:|---:|---:|
 | this repo, tier 0 | 15.95 | 16.86 | 25.21 | 27.57 |
-| **this repo, tier 2 + fused reduce (default)** | 16.69 | 17.66 | **27.09** | **29.82** |
+| **this repo, current default** | 17.28 | **18.31** | **26.91** | **29.83** |
 | qwen35-f64-oracle | 14.1 | 12.0 | 21.4 | 16.8 |
 | irun | **19.0** | **18.9** | n/a | n/a |
 | llama.cpp SYCL | 9.94 | 9.81 | 13.77 | 13.51 |
@@ -94,7 +94,7 @@ prefill/decode quadrants:
 
 | | BF16 pp512 | BF16 pp2048 | BF16 tg | Q8 pp512 | Q8 pp2048 | Q8 tg |
 |---|---:|---:|---:|---:|---:|---:|
-| ratio vs llama.cpp | 1.73x | 1.47x | 1.68-1.80x | 2.28x | 2.35x | 1.97-2.21x |
+| ratio vs llama.cpp | 1.73x | 1.46x | 1.74-1.87x | 2.29x | 2.36x | 1.95-2.21x |
 
 - **Q8 is a rout in both directions.** llama.cpp's quantized prefill runs its
   MMQ/dequant kernels; this engine dequantizes to a BF16 scratch and keeps
@@ -104,8 +104,9 @@ prefill/decode quadrants:
   column-parallel scan; it is now ours by 1924 to 1305. Their BF16 GEMM is
   still excellent — the difference is that their recurrent scan and ours were
   both the bottleneck, and ours is now 4x faster than it was.
-- **irun still wins BF16 decode** (18.9 vs our 17.7), the one number in this
-  document that is not ours. It is far behind on prefill: its Qwen prefill
+- **irun still wins BF16 decode** (18.9 vs our 18.3), the one number in this
+  document that is not ours — but the margin is now 3.1%, down from 7%, after
+  moving the T==1 GEMVs onto oneDNN (below). It is far behind on prefill: its Qwen prefill
   loops the decode kernels per token, so it barely scales from 512 to 2048
   (497 -> 520).
 - Decode moved a little too (Q8 27.6 -> 29.6 at depth 2048): the scan is on
@@ -319,8 +320,23 @@ per decoded token, so the reduce is not where its decode lead comes from.
 The MLP GEMV is essentially perfect. The decode gap is entirely in the
 non-MLP half — the GDN and attention projections, the vocabulary head, and
 per-launch overhead — where we run at about half the bandwidth the weights
-alone would justify. That is the place to look for irun's 7%, and it is a
-different phase than prefill's bottleneck.
+alone would justify.
+
+**That is where irun's lead was, and most of it is now closed.** This backend
+carried a forensic lever, `ORACLE_GPU_DNNL_DECODE`, written to A/B our
+hand-written `T == 1` GEMV against oneDNN precisely because irun uses oneDNN
+for its matmuls. Turning it on is worth **+4.0%** on 27B BF16 two-card decode
+(17.55 -> 18.26 tok/s), so it is now the default; `ORACLE_GPU_NO_DNNL_DECODE=1`
+restores the hand kernel. Q8 decode is untouched — it runs MMVQ, not this path.
+
+It is not bitwise equal to the hand GEMV (DPAS accumulates in its own order),
+so it is refereed against the f64 oracle, where it lands slightly *ahead* of
+the kernel it replaces: at the final decode position of the 0.8B probe, mean
+|d| 0.0230 against 0.0238 and max |d| 0.158 against 0.163, same argmax, and
+bitwise stable run to run. MTP is unaffected — acceptance stays at 0.893 on the
+27B with the lever either way, and MTP decode moves 47.8 -> 48.1 tok/s.
+
+Remaining BF16 decode gap to irun: **3.1%**, down from 7%.
 
 ## Reproducing
 

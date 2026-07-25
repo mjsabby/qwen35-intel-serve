@@ -316,11 +316,24 @@ float4. Every elementwise kernel in `sycl_backend.cpp` is a scalar
 ### Decode
 
 Different bottleneck, and the one place `irun` is still ahead (BF16 18.9 vs
-17.7 tok/s). Measured against a 594 GB/s weight-streaming roofline, the dense
-MLP GEMV runs at **97%** of what its weights alone would take, while
-everything else runs at **52%** — GDN projections alone are 13.8 ms against a
-9.4 ms roofline. The decode lever is the non-MLP projections and per-launch
-overhead, not the MLP and not the reduction (which is free at T=1).
+18.3 tok/s, a 3.1% margin, down from 7%). Measured against a 594 GB/s
+weight-streaming roofline, the dense MLP GEMV runs at **97%** of what its
+weights alone would take, while everything else runs at **52%** — GDN
+projections alone were 13.8 ms against a 9.4 ms roofline. The lever is the
+non-MLP projections and per-launch overhead, not the MLP and not the reduction
+(which is free at T=1).
+
+Most of the gap closed by routing `T == 1` GEMVs to oneDNN, which the repo
+already had a forensic lever for and which irun was right about: +4.0% decode,
+now the default, oracle-refereed, MTP acceptance unchanged. What is left:
+
+- re-run the roofline split now that the GEMV changed — the 52% figure is from
+  the hand kernel and the remaining inefficiency has not been re-attributed;
+- per-launch overhead: the column-parallel scan added two launches per GDN
+  layer, roughly 96 more per decoded token. Folding the gates into
+  `gdn_prep_qk` would give them back;
+- the vocabulary head is not separately priced yet — there is no `skip_head`
+  probe.
 
 ### Q8 prefill
 

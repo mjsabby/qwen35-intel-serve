@@ -1076,6 +1076,7 @@ class SyclBackend final : public Backend
 #if ORACLE_GPU_DNNL
         dnnl_on_ = std::getenv("ORACLE_GPU_NO_DNNL") == nullptr;
         dnnl_attn_off_ = std::getenv("ORACLE_GPU_NO_DNNL_ATTN") != nullptr;
+        dnnl_decode_ = std::getenv("ORACLE_GPU_NO_DNNL_DECODE") == nullptr;
         if (const char *cap = std::getenv("ORACLE_GPU_GEMM_SCORE_CAP"))
         {
             gemm_cap_ = std::max<int64_t>(4096, std::atoll(cap)); // test lever
@@ -1585,11 +1586,24 @@ class SyclBackend final : public Backend
             dnnl_mm(dev, T, D, O, x.p, D, w.p, 1, D, y.p, O, y_f32);
             return;
         }
-        // FORENSIC: route DECODE GEMVs (T==1) through oneDNN to A/B its GEMV vs our
-        // hand-written kernel — "what are we missing" test vs irun (they use oneDNN
-        // for matmuls). NOT bitwise (DPAS order); speed probe only.
-        static const bool dnnl_decode = std::getenv("ORACLE_GPU_DNNL_DECODE") != nullptr;
-        if (dnnl_on_ && dnnl_decode && T == 1 && clip == nullptr)
+        // Decode GEMVs (T == 1) also go to oneDNN. This started as a forensic
+        // A/B against irun, which uses oneDNN for its matmuls, and the answer
+        // was that they were right: 27B BF16 two-card decode 17.55 -> 18.26
+        // tok/s, +4.0%, which is most of the gap to irun's 18.9. Q8 decode is
+        // unaffected (it runs MMVQ, not this path).
+        //
+        // Not bitwise equal to the hand-written GEMV -- DPAS accumulates in its
+        // own order -- so it is refereed against the f64 oracle instead, and
+        // comes out slightly AHEAD of the kernel it replaces: at the final
+        // decode position of the 0.8B probe, mean |d| 0.0230 vs 0.0238 and
+        // max |d| 0.158 vs 0.163, same argmax. Deterministic run to run
+        // (A/A bitwise). ORACLE_GPU_NO_DNNL_DECODE=1 restores the hand kernel,
+        // which is the bit-exact path the low-precision gates use.
+        //
+        // Seal-safe: prewarm executes a T == 1 decode at maximum depth, so
+        // every decode-shaped primitive is created and cached before the
+        // allocation seal arms.
+        if (dnnl_on_ && dnnl_decode_ && T == 1 && clip == nullptr)
         {
             dnnl_mm(dev, T, D, O, x.p, D, w.p, 1, D, y.p, O, y_f32);
             return;
@@ -8621,6 +8635,7 @@ kernel void flash_partial(
     int64_t gemm_cap_ = 128LL << 20;
     bool dnnl_on_ = false;       // false when ORACLE_GPU_NO_DNNL is set (A/B lever)
     bool dnnl_attn_off_ = false; // ORACLE_GPU_NO_DNNL_ATTN: qb-kernel fallback
+    bool dnnl_decode_ = false;   // T==1 GEMVs on oneDNN (see matmul)
 #endif
     // ORACLE_GPU_EXPF_NOFMA: flip the glibc-expf port's polynomial contraction
     // variant if a libm update ever changes the host's (expf-sweep gate detects).
