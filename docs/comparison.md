@@ -292,11 +292,20 @@ disagreement is fundamental:**
 | residual add | separate `add_bf16` | fused into the reduce |
 
 irun's `tp_allreduce_add` does `gpu_add(g, r, x[r], x[r], o[c])` with `o[c]`
-owned by the other card. `docs/gpu.md` records why this engine refuses to do
-that on this driver: the first touch of an unmapped peer allocation returns
-silent zeros around 400 KB and takes the device out at 256 MB. irun gets away
-with it and skips the staging copy entirely; the price is two host
-synchronizations per collective, 256 of them per decoded token.
+owned by the other card, skipping the staging copy entirely. This engine can do
+that too — one spanning context, peer access enabled ahead of context creation,
+re-verified correct from 64 KiB to 512 MiB.
+
+The interesting part is that **irun's version of it is the slow version**.
+Their `add` kernel is `y[i] = a[i] + b[i]`, one float per work-item, and a
+4-byte-per-work-item peer read gets 10.0 GB/s where the copy engine gets 27.9.
+A float4 peer read gets 27.9 GB/s — the link, saturated — so peer-ness was
+never the problem, access width was. Folding the add into a wide peer read is
+the fastest formulation measured here (0.751 ms against 0.997 for
+pull-then-add, 1.33x), and it is *not* shipped because it hangs at 27B scale;
+see [remaining-work](remaining-work.md). irun therefore pays a 2.8x lower link
+rate on its reduce *and* two host synchronizations per collective, 256 of them
+per decoded token, so the reduce is not where its decode lead comes from.
 
 **Where our decode time actually goes** (measured, 27B BF16 two cards,
 56.7 ms/token), against a 594 GB/s weight-streaming roofline:

@@ -289,11 +289,29 @@ validating cleanly on Qwen3.5-0.8B at W=2:
 
 Both spin rather than block, and both perturb the cross-queue exchange that
 the default keeps to a single event pair. Find out why that pattern degrades
-and roughly 10-20% of prefill is available. Note also that `irun` sidesteps
-the question entirely by having kernels read the peer's pointer directly — see
-[docs/comparison.md](comparison.md); this engine refuses to do that because
-that access pattern returns silent zeros and then kills the device on this
-driver, but it means their reduce moves no staged bytes at all.
+and roughly 10-20% of prefill is available. A third variant, and the fastest one measured, is to drop the staging copy and
+have the kernel read the peer partial directly — legal here (one spanning
+context, peer access enabled before context creation) and re-verified correct
+from 64 KiB to 512 MiB. It must be a WIDE read: 4 B per work-item gets
+10.0 GB/s, float4 gets 27.9, which is the link saturated and exactly what the
+copy engine achieves. Folding the add into that stream measures 0.751 ms
+against 0.997 for pull-then-add, a 1.33x win, and it is bitwise identical.
+`ORACLE_GPU_ALLREDUCE=peer` selects it — and it hangs at 27B scale like the
+other two.
+
+**Three for three is the finding.** Reduce-scatter, bf16 partials and the
+direct peer read all pass at 0.8B and all hang at 27B, while the shipped
+copy-engine pull is fine. That points at something shared — this engine runs
+128 collectives per chunk with no host syncs and both queues deep, and every
+variant perturbs that pattern somewhere — rather than at any one formulation.
+Debug that and roughly 25% of the reduction is available, with the isolated
+benchmark already saying it is there.
+
+Separately, the same benchmark exposed an unclaimed win nothing to do with
+peers: a **local** elementwise add runs 393.8 GB/s scalar and 827.7 GB/s with
+float4. Every elementwise kernel in `sycl_backend.cpp` is a scalar
+`parallel_for(range(n))`, so roughly 2x is available across all of them —
+`round_to_bf16`, `add_bf16`, `swiglu`, the reduce body, and the rest.
 
 ### Decode
 

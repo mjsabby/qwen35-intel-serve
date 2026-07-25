@@ -39,6 +39,35 @@ two cards, the backend pulls the peer partial through device-to-device copy
 into local memory and performs the same local add/round sequence on both
 cards. Kernels do not use cross-device atomics or unordered reductions.
 
+The two cards share **one** `sycl::context`, with peer access enabled on both
+directions *before* the context is created — that order matters, because the
+Level-Zero V2 adapter establishes cross-device mappings at context creation and
+enabling access afterwards leaves peer reads silently broken. A byte-verified
+cross-copy self-check runs at startup.
+
+Kernels reading peer USM directly is therefore legal, and was re-measured on
+2026-07-25 as correct from 64 KiB to 512 MiB with no device loss. Older
+comments in this repository forbade it on correctness grounds; that
+justification was stale.
+
+Peer-read *bandwidth* turns entirely on access width. On a 20 MiB partial with
+a fused add and bf16 round:
+
+| | time | link rate |
+|---|---:|---:|
+| scalar peer read, 4 B per work-item | 2.098 ms | 10.0 GB/s |
+| **float4 peer read, 16 B per work-item** | **0.751 ms** | **27.9 GB/s** |
+| copy-engine pull alone | 0.751 ms | 27.9 GB/s |
+| copy-engine pull + scalar local add (shipped) | 0.997 ms | 21.0 GB/s |
+
+A wide peer read saturates the link exactly like the copy engine, and folding
+the add into the stream beats pull-then-add by 1.33x. The engine nevertheless
+still pulls, because the peer-read allreduce hangs at 27B scale — see
+[remaining-work](remaining-work.md). The same table shows a separate, unclaimed
+win: the local elementwise add runs at 393.8 GB/s scalar against 827.7 GB/s
+with float4, so **every scalar `parallel_for` elementwise kernel in this
+backend is leaving about 2x on the table.**
+
 ## Execution tiers
 
 Decode is dominated by weights and launch latency, so it uses specialized

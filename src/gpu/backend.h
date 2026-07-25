@@ -375,13 +375,15 @@ class Backend
                       float cap) = 0;
 
     // Pairwise all-reduce: dst0 = dst1 = src0 + src1 (f32, n elements).
-    // Implementation rule (measured driver behavior, docs/gpu.md): kernels
-    // never dereference peer pointers — each device PULLS the other's src via
-    // a copy-engine D2D memcpy into local scratch (direct over PCIe, no host
-    // staging), then adds locally. IEEE f32 addition commutes bitwise, so
-    // both devices hold identical sums. Host-syncs producers first
-    // (conservative; relax to event deps in the perf pass only if profiles
-    // demand and flips stay absent).
+    // Each device PULLS the other's src via a copy-engine D2D memcpy into local
+    // scratch (direct over PCIe, no host staging), then adds locally. IEEE f32
+    // addition commutes bitwise, so both devices hold identical sums.
+    // Kernels reading peer USM directly is legal here (one spanning context,
+    // peer access enabled before context creation) and a float4-wide peer read
+    // saturates the link at 27.9 GB/s, matching the copy engine -- only the
+    // scalar form is slow (10.0 GB/s). The pull is kept because the peer-read
+    // allreduce hangs at model scale, not because it is slower. See
+    // sycl_backend.cpp.
     // GPUGPU: pair-only; N>2 needs a ring.
     virtual void allreduce_pair_f32(const Buf &src0, const Buf &src1, const Buf &dst0, const Buf &dst1, int64_t n) = 0;
 
