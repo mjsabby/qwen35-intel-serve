@@ -312,14 +312,40 @@ So the repository's long-standing rule against dereferencing peer pointers is
 was wrong — the symptoms that rule recorded describe the one-way case, which
 is fine, but the conclusion it drew was right.
 
-That leaves **reduce-scatter** as the one open lead, and it is now more
-interesting rather than less: both of its transfers are copy-engine memcpys, so
-it is *not* the failure above, and it still does not finish a 27B pp2048 run
-that takes ~1 minute at full width. `ORACLE_GPU_ALLREDUCE=scatter` selects it.
-It is bitwise identical, moves 3n bytes per direction instead of 4n, halves the
-device-memory traffic, and is worth ~25% of a collective that is 30% of
-prefill. Finding out why it stalls is the highest-value open item on this
-phase.
+That leaves **reduce-scatter**, `ORACLE_GPU_ALLREDUCE=scatter`: bitwise
+identical, 3n bytes per direction instead of 4n, half the device-memory
+traffic, worth ~25% of a collective that is 30% of prefill. It stalls, and the
+investigation got most of the way to why.
+
+First, a methodology warning that cost real time here. The original evidence
+that scatter stalls was **contaminated**: leftover benchmark processes from
+killed background jobs were still holding the cards, and a second process then
+fails at model open with `DEVICE_LOST`, which looks exactly like a hang. The
+giveaway was in the log all along -- in the job that "proved" scatter hangs,
+the *default* configuration and `skip_reduce` produced no output either. Always
+confirm `ps -eo pid,cmd | grep bench.py` is empty before trusting a stall, and
+never run a GPU benchmark with `2>/dev/null`.
+
+Re-verified on a clean machine, the stall is real: 27B pp2048 does not finish,
+and so does 0.8B once `--chunk 5120` gives it the same `n`. So it tracks
+transfer size, not layer count.
+
+`tools/repro_scatter_stall.cpp` reduces it to ~90 lines with no model and no
+oneDNN, and the result is sharp: **one iteration deadlocks, eight complete**,
+at either size. Later submissions unblock earlier ones, which is the signature
+of a lazy command-list flush -- a cross-queue barrier waiting on a peer event
+that has not been submitted to the device. Each of these makes the 1-rep case
+pass: `SYCL_PI_LEVEL_ZERO_BATCH_SIZE=1`, `SYCL_UR_LEVEL_ZERO_BATCH_SIZE=1`,
+`UR_L0_USE_IMMEDIATE_COMMANDLISTS=1`.
+
+**None of them fixes the real model** -- 27B pp2048 with scatter still stalls
+under `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` (the default path is unaffected by
+that setting: 1901.6 / 18.03 against 1907.4 / 18.4, within noise). So the
+engine has at least one further contributor the reproducer does not model. The
+prime suspect is that the two queues are *also* wrapped as oneDNN streams via
+`dnnl::sycl_interop::make_stream`, and oneDNN submits into them between
+collectives; the reproducer has no oneDNN in it. Adding a oneDNN matmul on the
+same queues between iterations is the next step, and it is a cheap one.
 
 Separately, the same benchmark exposed an unclaimed win nothing to do with
 peers: a **local** elementwise add runs 393.8 GB/s scalar and 827.7 GB/s with
