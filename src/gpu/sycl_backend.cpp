@@ -1589,8 +1589,10 @@ class SyclBackend final : public Backend
         // Decode GEMVs (T == 1) also go to oneDNN. This started as a forensic
         // A/B against irun, which uses oneDNN for its matmuls, and the answer
         // was that they were right: 27B BF16 two-card decode 17.55 -> 18.26
-        // tok/s, +4.0%, which is most of the gap to irun's 18.9. Q8 decode is
-        // unaffected (it runs MMVQ, not this path).
+        // tok/s, +4.0%. Shape-aware routing for fused split-destination
+        // projections and exact Qwen attention close the rest of the measured
+        // dense-model gap. Q8 decode is unaffected (it runs MMVQ, not this
+        // path).
         //
         // Not bitwise equal to the hand-written GEMV -- DPAS accumulates in its
         // own order -- so it is refereed against the f64 oracle instead, and
@@ -2884,18 +2886,23 @@ kernel void flash_partial(
         // Two constraints: (a) G*chunk exp-scores must fit SLM, (b) kh*nsplit must
         // keep the machine busy — grouping cuts the WG count by G, so nsplit has to
         // rise to compensate or the traffic win is swamped by lost occupancy.
-        // 192 measured best across the fleet at 64K depth, re-swept after the GMAX=4
-        // bucket landed (E2B 1gpu 46.9->49.8, E2B 2gpu 60.9->65.6, E4B 1gpu
-        // 29.2->30.8, E4B 2gpu 43.1->45.2, 12B 2gpu 28.4->29.3, 12B 1gpu neutral).
+        // 192 measured best across the E-series fleet at 64K depth, re-swept after
+        // the GMAX=4 bucket landed (E2B 1gpu 46.9->49.8, E2B 2gpu 60.9->65.6,
+        // E4B 1gpu 29.2->30.8, E4B 2gpu 43.1->45.2, 12B 2gpu 28.4->29.3, 12B
+        // 1gpu neutral). Qwen3.6-27B has a different per-card geometry
+        // (G=6,H=256,kh=2): at 64K, 256 improves 13.77->14.32/14.47 tok/s while
+        // 224 gives 14.17 and 384 gives 13.70, so give only that shape its measured
+        // target. ORACLE_GQA_WGS continues to override both defaults.
         // The response is sharply non-monotonic — 128 and 384 are both WORSE than
         // either neighbour — so this is a measured optimum, not a "more is better"
         // knob: past it the per-split partials the combine merges cost more than the
         // extra parallelism buys, and below it the machine goes idle. The earlier
         // 256 was swept at shallow depth, where the tradeoff sits elsewhere.
-        static const int wg_target = [] {
+        static const int wg_override = [] {
             const char *e = std::getenv("ORACLE_GQA_WGS");
-            return e ? std::atoi(e) : 192;
+            return e ? std::atoi(e) : -1;
         }();
+        const int wg_target = wg_override >= 0 ? wg_override : ((G == 6 && H == 256) ? 256 : 192);
         const int SCg = std::max(32, std::min(1024, 4096 / std::max(1, G)));
         int nsplit = static_cast<int>((M + SCg - 1) / SCg);
         if (kh > 0)
@@ -3192,6 +3199,111 @@ kernel void flash_partial(
         {
             submit_flash_decode_gqa_impl<kGqaMaxG>(dev, Q, K, V, Out, n, G, kh, H, M, lo, ring, kv);
         }
+    }
+
+    // Qwen dense exact per-card full-attention shapes. Intel's page-attention
+    // schedule is the useful part here, not its FP16 paged cache: keep our linear
+    // BF16 cache and run one-pass ESIMD GQA4/GQA6 score/PV phases over it. The 2D
+    // V loads are the decisive win. Exact GQA4 is iRun's native geometry and
+    // covers 0.8B/2B/9B; exact GQA6 covers 27B without iRun's G=6 -> 8 padding.
+    // Every other shape falls back to the general GQA kernel.
+    void submit_flash_decode_qwen_esimd(int dev, const bf16 *Q, const bf16 *K, const bf16 *V, bf16 *Out, int n, int G,
+                                        int kh, int H, int64_t M, int64_t lo, int64_t ring, const KVRecompute kv)
+    {
+        if ((G != 4 && G != 6) || H != 256 || n != kh * G || lo != 0 || ring != 0 || kv.src != nullptr)
+        {
+            submit_flash_decode_best(dev, Q, K, V, Out, n, G, kh, H, M, lo, ring, kv);
+            return;
+        }
+        constexpr int kScoreTile = 64;
+        static const int pv_chunk_override = [] {
+            const char *e = std::getenv("ORACLE_QWEN_PV_CHUNK");
+            const int v = e ? std::atoi(e) : 1024;
+            return e && (v == 512 || v == 1024 || v == 2048) ? v : -1;
+        }();
+        // GQA4 benefits from extra split parallelism through the shallow/mid
+        // band, then from fewer partials once combine traffic dominates:
+        // 512 keys wins through ~24K, 1024 at 32K/49K, 2048 at 64K. Preserve
+        // the already-qualified 1024-key schedule for GQA6.
+        const int kPvChunk = pv_chunk_override > 0
+                                 ? pv_chunk_override
+                                 : (G == 4 ? (M < 32768 ? 512 : (M < 65536 ? 1024 : 2048)) : 1024);
+        static const int kPvLanes = [] {
+            const char *e = std::getenv("ORACLE_QWEN_PV_LANES");
+            return e && std::atoi(e) == 4 ? 4 : 2;
+        }();
+        const int64_t ktiles = (M + kScoreTile - 1) / kScoreTile;
+        const int nsplit = static_cast<int>((M + kPvChunk - 1) / kPvChunk);
+        const int64_t stride = H + 2;
+        ensure_scores(dev, static_cast<int64_t>(n) * M);
+        ensure_flash_part(dev, static_cast<int64_t>(n) * nsplit * stride + static_cast<int64_t>(n) * ktiles);
+        float *Sg = as_f32m(scores_scratch_[static_cast<size_t>(dev)]);
+        float *P = as_f32m(flash_part_[static_cast<size_t>(dev)]);
+        float *TM = P + static_cast<int64_t>(n) * nsplit * stride;
+
+        esimd::QwenGqaScoreParams sp;
+        sp.q = Q;
+        sp.K = K;
+        sp.probs = Sg;
+        sp.tile_max = TM;
+        sp.M = M;
+        sp.G = G;
+        sp.kh = kh;
+        esimd::qwen_gqa_scores(qs_[static_cast<size_t>(dev)], sp);
+
+        esimd::QwenGqaPVParams vp;
+        vp.probs = Sg;
+        vp.tile_max = TM;
+        vp.V = V;
+        vp.partials = P;
+        vp.M = M;
+        vp.stride = stride;
+        vp.G = G;
+        vp.kh = kh;
+        vp.nsplit = nsplit;
+        vp.tiles_per_split = kPvChunk / kScoreTile;
+        vp.local_lanes = kPvLanes;
+        esimd::qwen_gqa_pv(qs_[static_cast<size_t>(dev)], vp);
+
+        // Stable-softmax combine across the key-slice partials. Unlike v8,
+        // each partial deliberately keeps its own max; the rescale below is
+        // therefore substantive rather than a no-op.
+        const float *Pc = P;
+        const int nsp = nsplit;
+        const int64_t strd = stride;
+        qs_[dev].submit([&](sycl::handler &h) {
+            sycl::local_accessor<float, 1> w(512, h);
+            h.parallel_for(sycl::nd_range<1>(static_cast<int64_t>(n) * kWG, kWG), [=](sycl::nd_item<1> it) {
+                const int hd = static_cast<int>(it.get_group(0));
+                const int tid = static_cast<int>(it.get_local_id(0));
+                const float *base = Pc + static_cast<int64_t>(hd) * nsp * strd;
+                float mg = -3.4e38f;
+                for (int s = 0; s < nsp; ++s)
+                {
+                    mg = sycl::fmax(mg, base[s * strd + H]);
+                }
+                for (int s = tid; s < nsp; s += kWG)
+                {
+                    w[s] = sycl::exp(base[s * strd + H] - mg);
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                float den = 0.0f;
+                for (int s = 0; s < nsp; ++s)
+                {
+                    den += w[s] * base[s * strd + H + 1];
+                }
+                bf16 *orow = Out + hd * H;
+                for (int d = tid; d < H; d += kWG)
+                {
+                    float a = 0.0f;
+                    for (int s = 0; s < nsp; ++s)
+                    {
+                        a = sycl::fma(w[s], base[s * strd + d], a);
+                    }
+                    orow[d] = bf16(a / den);
+                }
+            });
+        });
     }
 
     // Variant 4: subgroup-per-position (COALESCED K reads, which beat lane-per-
@@ -3735,6 +3847,11 @@ kernel void flash_partial(
     void submit_flash_decode(int dev, const bf16 *Q, const bf16 *K, const bf16 *V, bf16 *Out, int n, int G, int kh,
                              int H, int64_t M, int64_t lo, int64_t ring, const KVRecompute kv, int variant)
     {
+        if (variant == 9)
+        {
+            submit_flash_decode_qwen_esimd(dev, Q, K, V, Out, n, G, kh, H, M, lo, ring, kv);
+            return;
+        }
         if (variant == 7)
         {
             // OpenCL partial handles k=v; plain/deep fall back to v5.
@@ -3750,9 +3867,19 @@ kernel void flash_partial(
         }
         if (variant == 8)
         {
-            // GQA grouping only pays when a KV head is shared (G >= 2); G == 1 (MHA)
-            // has nothing to amortize, so keep v5's per-head grid there.
-            submit_flash_decode_best(dev, Q, K, V, Out, n, G, kh, H, M, lo, ring, kv);
+            // The exact Qwen shape takes the direct-oracle, deterministic, and
+            // 64K-qualified ESIMD tier by default. Keep a forensic escape hatch;
+            // non-Qwen shapes fall back inside the wrapper to the established
+            // grouped kernel.
+            static const bool no_qwen_esimd = std::getenv("ORACLE_GPU_NO_QWEN_ESIMD") != nullptr;
+            if (!no_qwen_esimd)
+            {
+                submit_flash_decode_qwen_esimd(dev, Q, K, V, Out, n, G, kh, H, M, lo, ring, kv);
+            }
+            else
+            {
+                submit_flash_decode_best(dev, Q, K, V, Out, n, G, kh, H, M, lo, ring, kv);
+            }
             return;
         }
         if (variant == 6)
@@ -4376,8 +4503,10 @@ kernel void flash_partial(
         // (window==0, keys [0,S)) AND sliding layers (window>0 ring, keys
         // [lo,lo+max_keys) via the ring map) — the sliding layers were 44% of
         // the 12B decode token (40 layers on the 8-WG attn_core; profile 2026-
-        // 07-14). Global engages at S>=2048; sliding once the window is ~half
-        // full (max_keys>=512) so shallow decode stays on attn_core.
+        // 07-14). Generic global attention engages at S>=2048. Exact Qwen
+        // GQA4/GQA6 can engage earlier because its 64-key ESIMD tiling remains
+        // occupied where attn_core launches only n work-groups. Sliding engages
+        // once the window is ~half full (max_keys>=512).
         // FORENSIC: ORACLE_ATTN_TRACE prints the geometry + chosen path for the
         // first few decode calls (which kernel actually serves each layer kind).
         static const bool attn_trace = std::getenv("ORACLE_ATTN_TRACE") != nullptr;
@@ -4401,11 +4530,27 @@ kernel void flash_partial(
         // 26.8 on 2, where the head split makes G=8 and the tier engaged). v5 has
         // no G-sized state, so it handles any group size; the variants that DO
         // (v6 ESIMD, v8's accumulator arrays) fall back to v5 above G=8.
+        static const bool no_qwen_esimd = std::getenv("ORACLE_GPU_NO_QWEN_ESIMD") != nullptr;
+        static const int64_t qwen_esimd_min_m_override = [] {
+            const char *e = std::getenv("ORACLE_QWEN_ESIMD_MIN_M");
+            return e ? std::max<int64_t>(1, std::strtoll(e, nullptr, 10)) : -1;
+        }();
+        // GQA4 crosses the generic kernel near 96 keys. The direct
+        // BF16-input/f64-output component oracle qualifies both geometries at
+        // that boundary and through every production PV template.
+        const int64_t qwen_esimd_min_m =
+            qwen_esimd_min_m_override > 0
+                ? qwen_esimd_min_m_override
+                : static_cast<int64_t>(96);
+        const bool exact_qwen_esimd =
+            !no_qwen_esimd && (flash_decode_ == 8 || flash_decode_ == 9) && window == 0 && ring == 0 &&
+            (G == 4 || G == 6) && H == 256 && n == kh * G && kv.src == nullptr && S >= qwen_esimd_min_m;
         if (T == 1 && H <= 512 && G <= 64 && flash_decode_ != 0 &&
-            ((window == 0 && ring == 0 && S >= 2048) || (window > 0 && max_keys >= 512)))
+            (exact_qwen_esimd || (window == 0 && ring == 0 && S >= 2048) ||
+             (window > 0 && max_keys >= 512)))
         {
             const int64_t lo = (window > 0) ? std::max<int64_t>(0, S0 - window + 1) : static_cast<int64_t>(0);
-            trace("flash_decode");
+            trace(exact_qwen_esimd ? "qwen_esimd" : "flash_decode");
             submit_flash_decode(dev, Q, K, V, Out, n, G, kh, H, max_keys, lo, ring, kv, flash_decode_);
             return;
         }

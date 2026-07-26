@@ -70,10 +70,39 @@ so an *intermediate* depth still reallocates. A real chunked ingest — which
 short-prefill-against-a-deep-cache shape that prefix reuse produces on every
 follow-up turn of a long conversation. `Backend::reserve_attn_scratch` now
 takes those surfaces to their bounded ceilings before sealing. With that in
-place, 27B BF16 on two cards ingests 96,000 real tokens in 146.8 s with the
-seal armed and recovers 4/4 planted needles from ~19K, ~38K, ~58K and ~77K;
-per-chunk prefill runs 922 → 462 tok/s and decode 16.75 → 11.33 tok/s between
-8K and 96K depth.
+place, the final-policy 27B BF16 run on two cards ingests 98,304 real tokens
+in 107.2 s (916.7 tok/s average) with the seal armed and recovers 4/4 planted
+needles from ~19K, ~39K, ~59K and ~79K. The first/second-half chunk rates are
+1376.3 / 735.5 tok/s; decode is 18.74/18.22/17.36 tok/s at
+8K/32K/64K and 16.43 tok/s at final depth 98,368. It leaves
+1.60 / 2.83 GiB free. This run qualifies the final exact-GQA6 ESIMD and
+oneDNN projection policy together.
+
+At depth 2048, the new path and the previous production decode path select
+the same token; mean/p99/max absolute logit differences are
+0.0109/0.0391/0.125. Two independent runs of the new path are bitwise
+identical. Allocation seal mode 2 held throughout both the 64K performance
+run and the 98K real-ingest/retrieval gate.
+
+The dense decode port adds a direct component oracle rather than treating the
+previous production kernel as truth. `qwen-esimd-test` feeds BF16 Q/K/V into
+the production score and PV kernels, combines their stable-softmax partials,
+and compares with an f64 attention implementation:
+
+| geometry | depths | maximum output error |
+|---|---|---:|
+| GQA4, H=256 | 97, 512, 2,048, 2,113, 4,097 | 4.34e-8 |
+| GQA6, H=256 | 97, 512, 2,048 | 5.33e-8 |
+
+The model-level gates use the serving-final-token decode path with prewarm and
+allocation seal mode 2. For 0.8B, old-vs-new GQA4 logits keep the same argmax
+and top-20 set (mean/p99/max absolute difference
+0.03395/0.10156/0.1875). For 9B, the complete legacy-to-final change also
+keeps the same argmax and top-20 set (0.01686/0.0625/0.09375). Independent
+optimized 9B and 27B runs are bitwise repeatable, and the final no-environment
+defaults match those repeated outputs byte-for-byte. The oneDNN projection
+policy is width-gated: H=4096/5120 use it; H=1024/2048 retain the faster hand
+split-GEMV.
 
 ### Gated DeltaNet scan tiers
 

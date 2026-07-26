@@ -146,11 +146,15 @@ produces on every follow-up turn of a long conversation. Fixed by
 which takes those surfaces to their bounded ceilings before sealing. This is
 the strongest argument yet for keeping seal mode 2 on by default.
 
-**27B BF16, two cards, 96,000 real tokens — passes.** 104.6 s end to end
-(918 tok/s averaged over the whole ingest), 4/4 needles recovered from ~19K,
-~38K, ~58K and ~77K, seal mode 2 armed throughout, 1.60 / 2.83 GiB free at the
-end. Re-run after the column-parallel scan landed; it recovered the same four
-passcodes as the pre-rewrite run. The depth curves are the useful part:
+**27B BF16, two cards, 98,304 real tokens — passes.** The final-policy run
+ingests the prompt in 107.2 s (916.7 tok/s average), recovers 4/4 needles from ~19K,
+~39K, ~59K and ~79K, keeps seal mode 2 armed throughout, and leaves
+1.60 / 2.83 GiB free. The first/second-half chunk rates are
+1376.3 / 735.5 tok/s. Decode is 18.74/18.22/17.36 tok/s at 8K/32K/64K
+and 16.43 tok/s at final depth 98,368.
+
+For context, this was the depth curve before the Qwen-specific ESIMD decode
+path landed:
 
 | depth | per-chunk prefill | decode |
 |---:|---:|---:|
@@ -159,13 +163,10 @@ passcodes as the pre-rewrite run. The depth curves are the useful part:
 | ~66K | 763 tok/s | 13.45 tok/s |
 | ~96K | 562 tok/s | 11.28 tok/s |
 
-Prefill falls 2.8x and decode a third from 8K to 96K, which is the
-full-attention O(N²) term arriving — the Gated DeltaNet state is O(1) in
-depth, so this is attention, not the scan. Prefill's slope got steeper with
-the column-parallel scan for the obvious reason: the depth-independent part of
-the work got much cheaper, so the depth-dependent part now dominates sooner.
-That is the measurement the "depth-sensitive attention" item below was waiting
-on.
+Prefill still exposes the full-attention O(N²) term — the Gated DeltaNet state
+is O(1) in depth — but the old decode slope was primarily an inefficient
+attention kernel, not an unavoidable limit. The new path raises final-depth
+decode from the old 11.28 tok/s near 96K to 16.43 tok/s at 98K.
 
 Still to run: 27B BF16 MTP near 81K, 27B Q8 one-card near 16K, 27B Q8 two-card
 near 262K, and 35B-A3B Q8 near 262K. Do not describe 262K as fully
@@ -184,9 +185,10 @@ the engines.
 
 This engine leads llama.cpp in all four prefill/decode quadrants: BF16 prefill
 (1562/1880 vs 910/1305), Q8 prefill (1046/1438 vs 459/619), BF16 decode
-(16.6/17.5 vs 9.9/9.8) and Q8 decode (26.8/29.6 vs 13.8/13.5). `irun` still
-leads BF16 decode outright (18.9 vs 17.5), the one number in the comparison
-that is not ours.
+(16.6/17.5 vs 9.9/9.8) and Q8 decode (26.8/29.6 vs 13.8/13.5). After the
+dense decode port, this engine also leads `irun` at every tested
+0.8B/2B/9B/27B depth. On 27B the final results are 19.20 vs 19.1 at 512,
+19.17 vs 18.9 at 2K, and 17.33 vs 15.70 tok/s at 64K.
 
 Two build facts worth carrying forward: this llama.cpp revision refuses
 `-sm tensor` without flash attention, and with it a 27B BF16 prefill did not
@@ -355,26 +357,33 @@ float4. Every elementwise kernel in `sycl_backend.cpp` is a scalar
 
 ### Decode
 
-Different bottleneck, and the one place `irun` is still ahead (BF16 18.9 vs
-18.3 tok/s, a 3.1% margin, down from 7%). Measured against a 594 GB/s
-weight-streaming roofline, the dense MLP GEMV runs at **97%** of what its
-weights alone would take, while everything else runs at **52%** — GDN
-projections alone were 13.8 ms against a 9.4 ms roofline. The lever is the
-non-MLP projections and per-launch overhead, not the MLP and not the reduction
-(which is free at T=1).
+The irun gap is closed. Final 27B BF16 decode is **19.20 vs 19.1 tok/s at
+512**, **19.17 vs 18.9 at 2K**, and **17.33 vs 15.70 at 64K**. The complete
+dense matrix is in [comparison](comparison.md); every tested model/depth now
+favors this engine.
 
-Most of the gap closed by routing `T == 1` GEMVs to oneDNN, which the repo
-already had a forensic lever for and which irun was right about: +4.0% decode,
-now the default, oracle-refereed, MTP acceptance unchanged.
+The attention win comes from exact Qwen GQA4/GQA6 ESIMD kernels at
+`H=256`: every query head in a KV group shares one K/V pass, softmax uses
+deterministic tile-local partials, and V uses 16x16 two-dimensional BF16
+loads. GQA4 uses 512/1024/2048-key PV chunks as depth grows; GQA6 keeps 1024.
+`ORACLE_GPU_NO_QWEN_ESIMD=1` is the fallback control. The direct
+`qwen-esimd-test` f64 gate covers GQA4/GQA6 at the 97-key activation
+boundary and every production PV template with maximum output error 5.33e-8.
 
-Both engines have since been instrumented block by block (a profiler was ported
-into irun's `tp_card_worker`; see [comparison](comparison.md)) and the answer is
-that **there is no single hotspot left**. Normalized to the weight roofline,
-irun is 4-5 percentage points more efficient on both GEMM-bound blocks — MLP
-94% vs our 90%, GDN projections 83% vs our 78% — and that spread is
-approximately the whole remaining 3%. Both engines now run oneDNN for every
-matmul, so closing it means beating oneDNN at these shapes, or changing the
-shapes. Concretely still open:
+The remaining shallow win came from matching oneDNN to the projection shape.
+At H=4096/5120, Q|gate and MLP gate|up issue as contiguous oneDNN matmuls,
+while GDN beta/alpha use two oneDNN calls. H=1024/2048 keep the hand
+split-GEMV, which is 1–2% faster there. This raises 9B to 57.84/57.72 tok/s
+at 512/2K and 27B to 19.20/19.17.
+
+The base `T == 1` oneDNN route contributed +4.0% on 27B and is now the
+default, oracle-refereed, with MTP acceptance unchanged. The final
+split-destination routing above supplied the rest of the shallow-depth win.
+
+Both engines were instrumented block by block (a profiler was ported into
+irun's `tp_card_worker`; see [comparison](comparison.md)). That profile led to
+the split-destination audit above. The historical roofline and fused-QKV
+experiments remain useful evidence, but they are no longer an open irun gap.
 
 - ~~fuse `gdn_qkv` + `gdn_z` into one matmul~~ — **done**, and it behaved
   exactly as the benchmark predicted. The two weights are now one
@@ -456,12 +465,13 @@ Likely policy after measurement:
 
 ### Depth-sensitive attention
 
-`tools/longctx.sh --decode-at` measures this now. The 27B BF16 two-card curve
-is above: decode 16.75 -> 11.33 tok/s and per-chunk prefill 922 -> 462 tok/s
-between 8K and 96K. Tune the bounded fused-attention slab
-(`ORACLE_FUSED_SLAB`) and the flash-decode variants (`ORACLE_GPU_FLASH_DECODE`)
-against that curve, and re-measure at 262K on the configurations that reach
-it. Do not weaken deterministic behavior or allow post-seal growth.
+`tools/longctx.sh --decode-at` measures this now. The Qwen-specific decode
+path has moved the production result to 17.33 tok/s at 64K; the earlier
+98K final-policy real-ingest gate reaches 18.74/18.22/17.36/16.43 tok/s at
+8K/32K/64K/98K, with 4/4 retrieval and no post-seal allocation. Exact GQA4
+and GQA6 and the final projection policy are complete. The next work is to
+measure the configurations that reach 262K. Do not weaken deterministic
+behavior or allow post-seal growth.
 
 ## Priority 1: feature extensions
 

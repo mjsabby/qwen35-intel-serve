@@ -94,6 +94,15 @@ if(QWEN_GPU)
   )
   target_link_libraries(qwen-gpu PRIVATE qwen_gpu_model)
 
+  # Explicit hardware oracle for the exact Qwen GQA4/GQA6 ESIMD decode path.
+  # It is intentionally not a default ctest: the ordinary test suite also runs
+  # on hosts without an Intel GPU.
+  add_executable(qwen-esimd-test
+    tests/qwen_esimd_test.cpp
+  )
+  target_compile_options(qwen-esimd-test PRIVATE ${GPU_SYCL_COMPILE})
+  target_link_libraries(qwen-esimd-test PRIVATE qwen_gpu_backend)
+
   add_library(qwen-intel-serve SHARED
     src/gpu/c_api.cpp
   )

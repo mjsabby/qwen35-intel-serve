@@ -93,6 +93,65 @@ const Probe &probe()
     return p;
 }
 
+bool dnnl_decode_enabled()
+{
+#if defined(ORACLE_GPU_DNNL) && ORACLE_GPU_DNNL
+    static const bool enabled =
+        std::getenv("ORACLE_GPU_NO_DNNL") == nullptr &&
+        std::getenv("ORACLE_GPU_NO_DNNL_DECODE") == nullptr;
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool contiguous_decode_mm(int64_t width)
+{
+    static const bool on =
+        std::getenv("ORACLE_GPU_NO_CONTIGUOUS_DECODE_MM") == nullptr;
+    static const bool force =
+        std::getenv("ORACLE_GPU_CONTIGUOUS_DECODE_MM") != nullptr;
+    // oneDNN repays its fixed primitive/launch overhead at the 9B/27B decode
+    // widths. The hand split-GEMV remains 1-2% faster end to end at H=1024/2048.
+    return dnnl_decode_enabled() && on && (width >= 4096 || force);
+}
+
+int dnnl_split_decode_mask()
+{
+    // Forensic iRun-style projection layout. Bits select:
+    //   1: Q|gate as one contiguous oneDNN matmul
+    //   2: GDN beta/alpha as two oneDNN matmuls
+    //   4: MLP gate/up as two oneDNN matmuls
+    // ORACLE_GPU_DNNL_SPLIT keeps the original all-on shorthand.
+    static const int mask = [] {
+        if (const char *e = std::getenv("ORACLE_GPU_DNNL_SPLIT_MASK"))
+        {
+            return std::atoi(e) & 7;
+        }
+        return std::getenv("ORACLE_GPU_DNNL_SPLIT") ? 7 : -1;
+    }();
+    return mask;
+}
+
+bool dnnl_q_gate_decode_mm(int64_t)
+{
+    const int mask = dnnl_split_decode_mask();
+    return dnnl_decode_enabled() && mask >= 0 && (mask & 1) != 0;
+}
+
+bool dnnl_gdn_decode_mm(int64_t width)
+{
+    const int mask = dnnl_split_decode_mask();
+    return dnnl_decode_enabled() &&
+           (mask >= 0 ? (mask & 2) != 0 : width >= 4096);
+}
+
+bool dnnl_mlp_decode_mm(int64_t)
+{
+    const int mask = dnnl_split_decode_mask();
+    return dnnl_decode_enabled() && mask >= 0 && (mask & 4) != 0;
+}
+
 int64_t div_exact(int64_t a, int64_t b, const char *what)
 {
     if (b < 1 || a % b)
@@ -863,6 +922,10 @@ void GpuModel::allocate_scratch()
         s.red2_f32 = be_.alloc(d, chunk_ * H * 4);
         s.q = be_.alloc(d, chunk_ * NlD * kB16);
         s.gate = be_.alloc(d, chunk_ * NlD * kB16);
+        if (!q8_)
+        {
+            s.q_gate_decode = be_.alloc(d, 2 * NlD * kB16);
+        }
         s.k = be_.alloc(d, chunk_ * KlD * kB16);
         s.v = be_.alloc(d, chunk_ * KlD * kB16);
         s.attn = be_.alloc(d, chunk_ * NlD * kB16);
@@ -877,6 +940,10 @@ void GpuModel::allocate_scratch()
         {
             s.ff_gate = be_.alloc(d, chunk_ * Il * kB16);
             s.ff_up = be_.alloc(d, chunk_ * Il * kB16);
+            if (!q8_)
+            {
+                s.ff_gate_up_decode = be_.alloc(d, 2 * Il * kB16);
+            }
         }
         else
         {
@@ -1520,12 +1587,26 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
                         T, H, static_cast<float>(cfg_.rms_norm_eps));
             if (!l.linear)
             {
+                Buf q = s.q;
+                Buf gate = s.gate;
                 if (!probe().attn_mm)
                 {
                     if (T == 1)
                     {
-                        mm_split(d, s.xn, l.q_gate[static_cast<size_t>(d)],
-                                 s.q, NlD, s.gate, NlD, Buf{}, 0, T, H);
+                        if (!q8_ &&
+                            (contiguous_decode_mm(H) ||
+                             dnnl_q_gate_decode_mm(H)))
+                        {
+                            mm(d, s.xn, l.q_gate[static_cast<size_t>(d)], 0,
+                               s.q_gate_decode, T, H, 2 * NlD);
+                            q = s.q_gate_decode;
+                            gate = view(s.q_gate_decode, NlD * kB16);
+                        }
+                        else
+                        {
+                            mm_split(d, s.xn, l.q_gate[static_cast<size_t>(d)],
+                                     s.q, NlD, s.gate, NlD, Buf{}, 0, T, H);
+                        }
                     }
                     else
                     {
@@ -1534,10 +1615,10 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
                         mm(d, s.xn, l.q_gate[static_cast<size_t>(d)], NlD,
                            s.gate, T, H, NlD);
                     }
-                    be_.rmsnorm(d, s.q, l.q_norm[static_cast<size_t>(d)], s.q,
+                    be_.rmsnorm(d, q, l.q_norm[static_cast<size_t>(d)], q,
                                 T * Nl, D,
                                 static_cast<float>(cfg_.rms_norm_eps));
-                    be_.rope_qwen(d, s.q, T, static_cast<int>(Nl),
+                    be_.rope_qwen(d, q, T, static_cast<int>(Nl),
                                   static_cast<int>(D), cfg_.rotary_dim(),
                                   *chunk_rope[static_cast<size_t>(d)],
                                   rope_pos0[static_cast<size_t>(d)]);
@@ -1546,7 +1627,7 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
                     // RoPE so the only extra materialization is this bf16
                     // boundary.
                     be_.scale_bf16(
-                        d, s.q, s.q, T * NlD,
+                        d, q, q, T * NlD,
                         1.0f / std::sqrt(static_cast<float>(D)));
 
                     mm(d, s.xn, l.k[static_cast<size_t>(d)], 0, s.k,
@@ -1573,7 +1654,7 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
                 }
                 if (!probe().attn_core)
                 {
-                    be_.attention(d, s.q, l.k_cache[static_cast<size_t>(d)],
+                    be_.attention(d, q, l.k_cache[static_cast<size_t>(d)],
                                   l.v_cache[static_cast<size_t>(d)], s.attn,
                                   T, cache_len_, cache_len_ + T,
                                   static_cast<int>(Nl), static_cast<int>(Kl),
@@ -1581,7 +1662,7 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
                 }
                 if (!probe().attn_mm)
                 {
-                    be_.sigmoid_mul(d, s.attn, s.gate, T, NlD, false);
+                    be_.sigmoid_mul(d, s.attn, gate, T, NlD, false);
                     mm(d, s.attn, l.o[static_cast<size_t>(d)], 0,
                        s.red_f32, T, NlD, H, true);
                 }
@@ -1599,7 +1680,8 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
                 {
                     if (T == 1)
                     {
-                        mm(d, s.xn, l.gdn_qkv[static_cast<size_t>(d)], 0,
+                        mm(d, s.xn,
+                           l.gdn_qkv[static_cast<size_t>(d)], 0,
                            s.gdn_qkvz, T, H, Cl + Vdl);
                     }
                     else
@@ -1611,8 +1693,23 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
                     }
                     if (T == 1)
                     {
-                        mm_split(d, s.xn, l.gdn_ba[static_cast<size_t>(d)],
-                                 s.gdn_beta, nvl, s.gdn_a, nvl, Buf{}, 0, T, H);
+                        if (!q8_ && dnnl_gdn_decode_mm(H))
+                        {
+                            mm(d, s.xn,
+                               l.gdn_ba[static_cast<size_t>(d)], 0,
+                               s.gdn_beta, T, H, nvl);
+                            mm(d, s.xn,
+                               l.gdn_ba[static_cast<size_t>(d)], nvl,
+                               s.gdn_a, T, H, nvl);
+                        }
+                        else
+                        {
+                            mm_split(
+                                d, s.xn,
+                                l.gdn_ba[static_cast<size_t>(d)],
+                                s.gdn_beta, nvl, s.gdn_a, nvl, Buf{}, 0,
+                                T, H);
+                        }
                     }
                     else
                     {
@@ -1677,10 +1774,29 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
         for (int d = 0; d < g_; ++d)
         {
             Scratch &s = scratch_[static_cast<size_t>(d)];
+            Buf ff_gate = s.ff_gate;
+            Buf ff_up = s.ff_up;
             if (T == 1)
             {
-                mm_split(d, s.xn, l.gate_up[static_cast<size_t>(d)],
-                         s.ff_gate, Il, s.ff_up, Il, Buf{}, 0, T, H);
+                if (!q8_ && dnnl_mlp_decode_mm(H))
+                {
+                    mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], 0,
+                       s.ff_gate, T, H, Il);
+                    mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], Il,
+                       s.ff_up, T, H, Il);
+                }
+                else if (!q8_ && contiguous_decode_mm(H))
+                {
+                    mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], 0,
+                       s.ff_gate_up_decode, T, H, 2 * Il);
+                    ff_gate = s.ff_gate_up_decode;
+                    ff_up = view(s.ff_gate_up_decode, Il * kB16);
+                }
+                else
+                {
+                    mm_split(d, s.xn, l.gate_up[static_cast<size_t>(d)],
+                             s.ff_gate, Il, s.ff_up, Il, Buf{}, 0, T, H);
+                }
             }
             else
             {
@@ -1689,8 +1805,8 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
                 mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], Il,
                    s.ff_up, T, H, Il);
             }
-            be_.swiglu(d, s.ff_gate, s.ff_up, T * Il);
-            mm(d, s.ff_gate, l.down[static_cast<size_t>(d)], 0,
+            be_.swiglu(d, ff_gate, ff_up, T * Il);
+            mm(d, ff_gate, l.down[static_cast<size_t>(d)], 0,
                s.red_f32, T, Il, H, true);
         }
         reduce_round_to_tmp(T * H);
@@ -1818,12 +1934,25 @@ void GpuModel::mtp_layer_forward(int64_t T)
     for (int d = 0; d < g_; ++d)
     {
         Scratch &s = scratch_[static_cast<size_t>(d)];
+        Buf q = s.q;
+        Buf gate = s.gate;
         be_.rmsnorm(d, s.h, l.input_norm[static_cast<size_t>(d)], s.xn,
                     T, H, static_cast<float>(cfg_.rms_norm_eps));
         if (T == 1)
         {
-            mm_split(d, s.xn, l.q_gate[static_cast<size_t>(d)],
-                     s.q, NlD, s.gate, NlD, Buf{}, 0, T, H);
+            if (!q8_ &&
+                (contiguous_decode_mm(H) || dnnl_q_gate_decode_mm(H)))
+            {
+                mm(d, s.xn, l.q_gate[static_cast<size_t>(d)], 0,
+                   s.q_gate_decode, T, H, 2 * NlD);
+                q = s.q_gate_decode;
+                gate = view(s.q_gate_decode, NlD * kB16);
+            }
+            else
+            {
+                mm_split(d, s.xn, l.q_gate[static_cast<size_t>(d)],
+                         s.q, NlD, s.gate, NlD, Buf{}, 0, T, H);
+            }
         }
         else
         {
@@ -1832,13 +1961,13 @@ void GpuModel::mtp_layer_forward(int64_t T)
             mm(d, s.xn, l.q_gate[static_cast<size_t>(d)], NlD,
                s.gate, T, H, NlD);
         }
-        be_.rmsnorm(d, s.q, l.q_norm[static_cast<size_t>(d)], s.q,
+        be_.rmsnorm(d, q, l.q_norm[static_cast<size_t>(d)], q,
                     T * Nl, D, static_cast<float>(cfg_.rms_norm_eps));
-        be_.rope_qwen(d, s.q, T, static_cast<int>(Nl),
+        be_.rope_qwen(d, q, T, static_cast<int>(Nl),
                       static_cast<int>(D), cfg_.rotary_dim(),
                       rope_[static_cast<size_t>(d)], mtp_cache_len_);
         be_.scale_bf16(
-            d, s.q, s.q, T * NlD,
+            d, q, q, T * NlD,
             1.0f / std::sqrt(static_cast<float>(D)));
 
         mm(d, s.xn, l.k[static_cast<size_t>(d)], 0, s.k,
@@ -1860,12 +1989,12 @@ void GpuModel::mtp_layer_forward(int64_t T)
             view(l.v_cache[static_cast<size_t>(d)],
                  mtp_cache_len_ * KlD * kB16),
             T * KlD * kB16);
-        be_.attention(d, s.q, l.k_cache[static_cast<size_t>(d)],
+        be_.attention(d, q, l.k_cache[static_cast<size_t>(d)],
                       l.v_cache[static_cast<size_t>(d)], s.attn,
                       T, mtp_cache_len_, mtp_cache_len_ + T,
                       static_cast<int>(Nl), static_cast<int>(Kl),
                       static_cast<int>(D), 0, 0);
-        be_.sigmoid_mul(d, s.attn, s.gate, T, NlD, false);
+        be_.sigmoid_mul(d, s.attn, gate, T, NlD, false);
         mm(d, s.attn, l.o[static_cast<size_t>(d)], 0,
            s.red_f32, T, NlD, H, true);
     }
@@ -1893,10 +2022,29 @@ void GpuModel::mtp_layer_forward(int64_t T)
         for (int d = 0; d < g_; ++d)
         {
             Scratch &s = scratch_[static_cast<size_t>(d)];
+            Buf ff_gate = s.ff_gate;
+            Buf ff_up = s.ff_up;
             if (T == 1)
             {
-                mm_split(d, s.xn, l.gate_up[static_cast<size_t>(d)],
-                         s.ff_gate, Il, s.ff_up, Il, Buf{}, 0, T, H);
+                if (!q8_ && dnnl_mlp_decode_mm(H))
+                {
+                    mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], 0,
+                       s.ff_gate, T, H, Il);
+                    mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], Il,
+                       s.ff_up, T, H, Il);
+                }
+                else if (!q8_ && contiguous_decode_mm(H))
+                {
+                    mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], 0,
+                       s.ff_gate_up_decode, T, H, 2 * Il);
+                    ff_gate = s.ff_gate_up_decode;
+                    ff_up = view(s.ff_gate_up_decode, Il * kB16);
+                }
+                else
+                {
+                    mm_split(d, s.xn, l.gate_up[static_cast<size_t>(d)],
+                             s.ff_gate, Il, s.ff_up, Il, Buf{}, 0, T, H);
+                }
             }
             else
             {
@@ -1905,8 +2053,8 @@ void GpuModel::mtp_layer_forward(int64_t T)
                 mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], Il,
                    s.ff_up, T, H, Il);
             }
-            be_.swiglu(d, s.ff_gate, s.ff_up, T * Il);
-            mm(d, s.ff_gate, l.down[static_cast<size_t>(d)], 0,
+            be_.swiglu(d, ff_gate, ff_up, T * Il);
+            mm(d, ff_gate, l.down[static_cast<size_t>(d)], 0,
                s.red_f32, T, Il, H, true);
         }
         reduce_round_to_tmp(T * H);

@@ -62,6 +62,41 @@ struct FlashPVParams
 // the partial's acc[d]. Within band (matches the SYCL PV order per (hd,d)).
 void flash_pv(sycl::queue &q, const FlashPVParams &p);
 
+// Qwen dense full-attention decode fast path. The supported per-card shapes are
+// exact GQA4/GQA6 with H=256 and plain linear BF16 K/V caches. Four ESIMD
+// work-items split the head dimension, share each K read across the whole GQA
+// group, reduce a 64-key tile through SLM, and store tile-local exp scores plus
+// the tile max. The PV launch consumes a configurable number of 64-key tiles
+// per partial and loads V as 16x16 2D cache blocks, again one pass shared by
+// the whole group. The regular-SYCL backend combines stable-softmax partials.
+struct QwenGqaScoreParams
+{
+    const void *q;    // [kh*G, 256] bf16, already scaled
+    const void *K;    // [M, kh, 256] bf16
+    float *probs;     // [kh*G, M] f32, exp(score - tile_max)
+    float *tile_max;  // [kh*G, ceil(M/64)] f32
+    int64_t M;
+    int G, kh;
+};
+
+void qwen_gqa_scores(sycl::queue &q, const QwenGqaScoreParams &p);
+
+struct QwenGqaPVParams
+{
+    const float *probs;     // [kh*G, M] tile-local probabilities
+    const float *tile_max;  // [kh*G, ceil(M/64)]
+    const void *V;          // [M, kh, 256] bf16
+    float *partials;        // [kh*G, nsplit, stride]
+    int64_t M;
+    int64_t stride;
+    int G, kh;
+    int nsplit;
+    int tiles_per_split;    // 64-key tiles in one stable-softmax partial
+    int local_lanes;        // work-items sharing each 64-key PV tile
+};
+
+void qwen_gqa_pv(sycl::queue &q, const QwenGqaPVParams &p);
+
 } // namespace esimd
 } // namespace gpu
 } // namespace oracle

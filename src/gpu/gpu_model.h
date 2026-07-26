@@ -184,6 +184,7 @@ class GpuModel
 
         Buf q;
         Buf gate;
+        Buf q_gate_decode; // one T=1 row: q|gate, for a contiguous decode GEMM
         Buf k;
         Buf v;
         Buf attn;
@@ -198,6 +199,7 @@ class GpuModel
 
         Buf ff_gate;
         Buf ff_up;
+        Buf ff_gate_up_decode; // one T=1 row: gate|up, contiguous decode GEMM
         Buf logits;
 
         Buf moe_router_bf16;

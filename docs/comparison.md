@@ -3,7 +3,8 @@
 Three private engines on this box run Qwen3.6-27B on the same pair of Arc Pro
 B70 cards, plus llama.cpp's SYCL backend. This is the measured comparison the
 handoff asked for, run on identical token streams rather than reconciled from
-each project's own README.
+each project's own README. A later dense-model decode pass also covers
+Qwen3.5-0.8B, 2B, and 9B against `irun`.
 
 ## What was compared
 
@@ -66,6 +67,36 @@ BF16 pp512 850.7 / tg 9.58). BF16 lands close to the old figure; Q8 prefill
 measures much lower on this revision. Different llama.cpp build, different
 harness, so treat the runbook values as historical.
 
+## Dense BF16 decode against irun
+
+This is the final production-default result after porting the useful parts of
+irun's decode strategy. All rows are batch 1, BF16, two B70s, no MTP, the same
+prompt token IDs, and 64 generated tokens. Shallow rows are five-run medians;
+64K rows are three-run medians.
+
+| model | depth | this repo before | this repo final | irun | final vs irun |
+|---|---:|---:|---:|---:|---:|
+| 0.8B | 512 | 198.12 | **279.10** | 252.9 | **+10.4%** |
+| 0.8B | 2,048 | 275.19 | **276.97** | 250.0 | **+10.8%** |
+| 0.8B | 65,536 | 175.12 | **225.64** | 206.5 | **+9.3%** |
+| 2B | 512 | 138.93 | **174.41** | 164.0 | **+6.3%** |
+| 2B | 2,048 | 172.75 | **173.82** | 162.0 | **+7.3%** |
+| 2B | 65,536 | 128.02 | **151.96** | 142.9 | **+6.3%** |
+| 9B | 512 | 50.20 | **57.84** | 56.2 | **+2.9%** |
+| 9B | 2,048 | 55.25 | **57.72** | 56.0 | **+3.1%** |
+| 9B | 65,536 | 43.50 | **51.28** | 47.6 | **+7.7%** |
+| 27B | 512 | 17.33 | **19.20** | 19.1 | **+0.5%** |
+| 27B | 2,048 | 18.46 | **19.17** | 18.9 | **+1.4%** |
+| 27B | 65,536 | 16.54 | **17.33** | 15.7 | **+10.4%** |
+
+Two changes account for the result:
+
+- the Qwen ESIMD attention path now handles exact per-card GQA4 as well as
+  GQA6, engages at 96 keys, and uses a depth-sensitive PV split schedule;
+- at hidden widths 4096 and above, Q|gate and MLP gate|up use contiguous
+  oneDNN matmuls, while GDN beta/alpha use two oneDNN matmuls. H=1024/2048
+  retain the hand split-GEMV because it is 1–2% faster there.
+
 ## Qwen3.6-27B, 2 GPUs, batch 1
 
 Prefill (prompt tok/s):
@@ -84,9 +115,9 @@ Decode (generated tok/s at that depth):
 | engine | BF16 @512 | BF16 @2048 | Q8 @512 | Q8 @2048 |
 |---|---:|---:|---:|---:|
 | this repo, tier 0 | 15.95 | 16.86 | 25.21 | 27.57 |
-| **this repo, current default** | 17.29 | **18.42** | **26.91** | **29.83** |
+| **this repo, current default** | **19.20** | **19.17** | **26.91** | **29.83** |
 | qwen35-f64-oracle | 14.1 | 12.0 | 21.4 | 16.8 |
-| irun | **19.0** | **18.9** | n/a | n/a |
+| irun | 19.1 | 18.9 | n/a | n/a |
 | llama.cpp SYCL | 9.94 | 9.81 | 13.77 | 13.51 |
 
 Against llama.cpp on the same token stream, this engine is ahead in all four
@@ -104,15 +135,54 @@ prefill/decode quadrants:
   column-parallel scan; it is now ours by 1924 to 1305. Their BF16 GEMM is
   still excellent — the difference is that their recurrent scan and ours were
   both the bottleneck, and ours is now 4x faster than it was.
-- **irun still wins BF16 decode** (18.9 vs our 18.3), the one number in this
-  document that is not ours — but the margin is now 2.5%, down from 7%, after
-  moving the T==1 GEMVs onto oneDNN and fusing the GDN qkv+z projection
-  (below). It is far behind on prefill: its Qwen prefill
-  loops the decode kernels per token, so it barely scales from 512 to 2048
-  (497 -> 520).
+- **This repo now leads irun at every measured dense-model depth.** On 27B the
+  shallow margin is small (19.20 vs 19.1 at 512), while at 64K it is 17.33 vs
+  15.70. irun remains far behind on prefill: its Qwen prefill loops the decode
+  kernels per token, so it barely scales from 512 to 2048 (497 -> 520).
 - Decode moved a little too (Q8 27.6 -> 29.6 at depth 2048): the scan is on
   the decode path as well, at T=1, where the column tier turns one 24-group
   launch into a 768-group one.
+
+## Qwen3.6-27B BF16 decode at 64K
+
+The long-context comparison uses the same two B70s, batch 1, no MTP, the
+exact 65,536-token stream `[248046] + [27502] * 65535`, and 64 decoded
+tokens on both engines:
+
+| implementation | decode tok/s | latency | relative to `irun` |
+|---|---:|---:|---:|
+| `irun` | 15.70 | 63.69 ms/token | 1.000x |
+| this repo, previous grouped-GQA kernel | 13.77 | 72.62 ms/token | 0.877x |
+| this repo, first GQA6 default | 16.54 | 60.46 ms/token | 1.053x |
+| this repo, current default | **17.33** | **57.70 ms/token** | **1.104x** |
+
+The previous kernel was 12.3% behind `irun`; the current default is 10.4%
+ahead and improves this engine's original result by 25.9%.
+
+The attention path supports the dense Qwen per-card `G=4` and `G=6`,
+`H=256` geometries. All query heads in a KV group share one K/V pass,
+softmax uses deterministic tile-local partials, and V uses ESIMD 16x16
+two-dimensional BF16 loads. Other shapes fall back to the grouped-GQA
+kernel; `ORACLE_GPU_NO_QWEN_ESIMD=1` forces that fallback.
+
+The correctness and production gates passed:
+
+- `qwen-esimd-test` compares GQA4/GQA6 at the 97-key activation boundary
+  and through every production PV template directly with an f64 attention
+  reference; maximum output error is 5.33e-8;
+- final 9B and 27B no-environment outputs match independent optimized reruns
+  bit-for-bit under allocation seal mode 2;
+- GQA4 old/new full-model probes keep the same argmax and top-20 set;
+- a real 98,304-token sealed ingest recovers all four planted facts, finishes
+  at 16.43 decode tok/s, and leaves 1.60 / 2.83 GiB free.
+
+Reproduce the production-default 64K result with:
+
+```bash
+./tools/bench.sh --model Qwen/Qwen3.6-27B --gpus 2 \
+  --prompt-tokens 65536 --decode 64 --warmup 0 --repeats 1 \
+  --max-seq 65728 --json-out /tmp/qwen64.json
+```
 
 ## Where our prefill time went
 
@@ -272,10 +342,10 @@ against those bits.
 
 ## irun, layer by layer
 
-irun holds the one number in this document that is not ours — BF16 decode,
-18.9 vs 17.7 tok/s. Its Qwen path has no profiler (`IRUN_PROF` only
-instruments its Gemma forward), so this is a structural read of
-`common/qwen_tp_forward.hpp` against `GpuModel::forward_core`, plus a roofline.
+This section records the pre-port profile that explained irun's former
+shallow-decode lead. irun's Qwen path had no profiler (`IRUN_PROF` only
+instrumented its Gemma forward), so one was added to its real TP decode path
+and compared with `GpuModel::forward_core`.
 
 **Launch counts per decode layer are not the difference — we already use
 fewer.** Their GDN layer is norm, cvt, qkv matmul, z matmul, cvt, beta matmul,
@@ -349,11 +419,10 @@ the bucket mismatch:
 | ours, GDN projections (incl. out) | 12.01 ms | 9.36 ms | 78% |
 | irun, GDN projections (excl. out) | 8.26 ms | 6.82 ms | **83%** |
 
-**There is no smoking gun.** irun is 4-5 percentage points more efficient on
-both GEMM-bound blocks, and that spread accounts for essentially the whole
-remaining 3% — the decode gap is diffuse GEMM efficiency, not a structural
-difference, now that both engines run oneDNN for every matmul. Two things this
-does settle:
+The profile initially looked diffuse, but the call-site audit exposed one
+structural difference: split-destination Q|gate, beta|alpha, and gate|up
+projections bypassed oneDNN in this repo. Width-gated oneDNN routing plus the
+exact GQA4 port closes that gap. Two other conclusions still hold:
 
 - **the column-parallel scan wins at decode too** — 1.09 ms against 3.96 ms,
   and irun's bucket is the one that also carries the conv;
@@ -377,21 +446,31 @@ non-MLP half — the GDN and attention projections, the vocabulary head, and
 per-launch overhead — where we run at about half the bandwidth the weights
 alone would justify.
 
-**That is where irun's lead was, and most of it is now closed.** This backend
-carried a forensic lever, `ORACLE_GPU_DNNL_DECODE`, written to A/B our
-hand-written `T == 1` GEMV against oneDNN precisely because irun uses oneDNN
-for its matmuls. Turning it on is worth **+4.0%** on 27B BF16 two-card decode
-(17.55 -> 18.26 tok/s), so it is now the default; `ORACLE_GPU_NO_DNNL_DECODE=1`
-restores the hand kernel. Q8 decode is untouched — it runs MMVQ, not this path.
+**That is where irun's former lead was.** The first step was
+`ORACLE_GPU_DNNL_DECODE`, written to A/B the hand-written `T == 1` GEMV
+against oneDNN precisely because irun uses oneDNN for its matmuls. It was
+worth **+4.0%** on 27B BF16 two-card decode (17.55 -> 18.26 tok/s) and is now
+the base default; `ORACLE_GPU_NO_DNNL_DECODE=1` restores the hand kernel.
+Q8 decode is untouched — it runs MMVQ, not this path.
 
-It is not bitwise equal to the hand GEMV (DPAS accumulates in its own order),
-so it is refereed against the f64 oracle, where it lands slightly *ahead* of
-the kernel it replaces: at the final decode position of the 0.8B probe, mean
-|d| 0.0230 against 0.0238 and max |d| 0.158 against 0.163, same argmax, and
-bitwise stable run to run. MTP is unaffected — acceptance stays at 0.893 on the
-27B with the lever either way, and MTP decode moves 47.8 -> 48.1 tok/s.
+The remaining call-site audit found fused weights whose split destinations
+still sent them around oneDNN. At H=4096/5120, Q|gate and MLP gate|up now
+write contiguous scratch through oneDNN, while GDN beta/alpha use two oneDNN
+calls. The smaller H=1024/2048 models retain the hand split-GEMV because it is
+1–2% faster end to end. `ORACLE_GPU_NO_CONTIGUOUS_DECODE_MM=1` disables the
+contiguous route; `ORACLE_GPU_DNNL_SPLIT_MASK` (Q|gate=1, beta/alpha=2,
+gate/up=4) retains the measured split variants as forensic controls.
 
-Remaining BF16 decode gap to irun: **3.1%**, down from 7%.
+oneDNN is not bitwise equal to the hand GEMV (DPAS accumulates in its own
+order), so it is refereed against the f64 oracle, where it lands slightly
+*ahead* of the kernel it replaces: at the final decode position of the 0.8B
+probe, mean |d| 0.0230 against 0.0238 and max |d| 0.158 against 0.163, same
+argmax, and bitwise stable run to run. MTP is unaffected — acceptance stays
+at 0.893 on the 27B with the lever either way, and MTP decode moves
+47.8 -> 48.1 tok/s.
+
+The final 27B result is **19.20 vs 19.1 tok/s at 512**, **19.17 vs 18.9 at
+2K**, and **17.33 vs 15.70 at 64K**.
 
 ## Reproducing
 
