@@ -130,6 +130,25 @@ Reasoning is split from visible text and mapped to
 thinking blocks (Anthropic). `--no-thinking` disables it server-wide; request
 `chat_template_kwargs` can override template settings.
 
+Thinking *depth* is a template feature of Qwen3.8 and later: `reasoning_effort`
+selects an injected instruction block, so it costs prompt tokens and no engine
+support. Levels are `xhigh` (the template's own default), `medium`, and `low`.
+Each protocol's native spelling is accepted and lands on the same kwarg:
+
+| client sends | |
+|---|---|
+| `reasoning_effort: "low"` | Chat Completions / Completions |
+| `reasoning: {"effort": "low"}` | Responses |
+| `thinking: {"type": "enabled", "budget_tokens": N}` | Anthropic Messages, bucketed: `<4096` low, `<16384` medium, else xhigh |
+| `thinking: {"type": "disabled"}` | Anthropic Messages, turns thinking off |
+| `chat_template_kwargs: {"reasoning_effort": "low"}` | any protocol; wins over the above |
+
+OpenAI's enum is accepted as aliases (`high`→`xhigh`, `minimal`/`none`→`low`)
+so stock SDKs work unchanged, and an unknown value is a 400 rather than a
+template crash. `--reasoning-effort` sets the server-wide default. Checkpoints
+whose template predates the field (Qwen3.5, Qwen3.6) ignore it and render
+identically, so the flag is safe to leave set across the model matrix.
+
 ## Image and video requests
 
 Chat Completions accepts standard image parts and a parallel video extension:

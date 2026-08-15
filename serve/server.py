@@ -15,6 +15,9 @@ protocol; response_format json_object AND json_schema are supported
 Tool-call NAMES are grammar-forced to the declared tool set on plain AND
 speculative paths (serve/tool_grammar.py; host-side mask, no device support;
 --no-tool-name-forcing to disable).
+Thinking depth is read from whichever spelling the client's SDK uses —
+reasoning_effort, reasoning.effort, or Anthropic's thinking budget — and
+forwarded to the template (Qwen3.8+); see request_reasoning.
 --trace-dir (or ORACLE_TRACE_DIR) dumps per-request debug traces — client
 body, rendered prompt, raw output, SSE frames — see serve/trace.py.
 """
@@ -248,13 +251,85 @@ def sanitize_tools(tools):
 #: --no-thinking.
 THINKING_DEFAULTS = {"enable_thinking": True, "preserve_thinking": True}
 
+#: Qwen3.8 added `reasoning_effort` to the chat template. It selects an
+#: injected instruction block and nothing else — no sampling or engine support
+#: is involved, so the whole cost is prompt tokens. Templates that predate the
+#: field (Qwen3.5/Qwen3.6) ignore the kwarg and render identically, so it is
+#: safe to forward across the whole checkpoint matrix.
+REASONING_EFFORTS = ("xhigh", "medium", "low")
+#: Stock OpenAI clients only know low/medium/high, newer ones also
+#: minimal/none, and `high` is NOT one of Qwen's levels. Map that enum onto
+#: Qwen's ladder so an unmodified SDK — or a Copilot/Azure front end reusing
+#: it — does not eat a 400 for saying the ordinary thing.
+REASONING_ALIASES = {"high": "xhigh", "minimal": "low", "none": "low"}
+
+
+def normalize_reasoning_effort(value):
+    """Qwen's levels plus the OpenAI enum; None means "client said nothing"."""
+    if value is None:
+        return None
+    v = REASONING_ALIASES.get(str(value).strip().lower(), str(value).strip().lower())
+    if v not in REASONING_EFFORTS:
+        raise ValueError(
+            f"unsupported reasoning_effort {value!r} — expected one of "
+            f"{', '.join(REASONING_EFFORTS)} (or the OpenAI aliases "
+            f"{', '.join(sorted(REASONING_ALIASES))})")
+    return v
+
+
+def _effort_arg(value):
+    """--reasoning-effort accepts exactly what the wire does, same message."""
+    try:
+        return normalize_reasoning_effort(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def request_reasoning(body: dict) -> dict:
+    """Reasoning controls out of whichever protocol the client happens to speak.
+
+      OpenAI chat completions   reasoning_effort: "low"
+      OpenAI Responses          reasoning: {"effort": "low"}
+      Anthropic Messages        thinking: {"type": "enabled",
+                                           "budget_tokens": 8192}
+
+    All three land on the same template kwarg. Anthropic has no effort ladder,
+    so its token budget is bucketed onto ours; `type: "disabled"` is the only
+    way an Anthropic client can ask for no thinking at all, so it maps to the
+    `--no-thinking` pair rather than to a level.
+    """
+    out: dict = {}
+    effort = body.get("reasoning_effort")
+    reasoning = body.get("reasoning")
+    if effort is None and isinstance(reasoning, dict):
+        effort = reasoning.get("effort")
+    thinking_req = body.get("thinking")
+    if isinstance(thinking_req, dict):
+        if thinking_req.get("type") == "disabled":
+            out["enable_thinking"] = False
+            out["preserve_thinking"] = False
+        elif effort is None:
+            budget = thinking_req.get("budget_tokens")
+            if isinstance(budget, int):
+                out["enable_thinking"] = True
+                effort = ("low" if budget < 4096 else
+                          "medium" if budget < 16384 else "xhigh")
+    effort = normalize_reasoning_effort(effort)
+    if effort is not None:
+        out["reasoning_effort"] = effort
+    return out
+
 
 def template_kwargs(body: dict, defaults) -> dict:
     """`chat_template_kwargs` (the vLLM/SGLang convention) merged over the
     server defaults. The Qwen template accepts `enable_thinking` /
-    `preserve_thinking`, so switching them on needs forwarding, not a fork."""
+    `preserve_thinking` / `reasoning_effort`, so switching them on needs
+    forwarding, not a fork. Each protocol's native reasoning field is read too
+    (see `request_reasoning`); an explicit `chat_template_kwargs` still wins,
+    since it names the template contract directly."""
     kw = dict(THINKING_DEFAULTS)
     kw.update(getattr(defaults, "chat_template_kwargs", None) or {})
+    kw.update(request_reasoning(body))
     req = body.get("chat_template_kwargs")
     if isinstance(req, dict):
         kw.update(req)
@@ -1224,6 +1299,12 @@ def main():
     ap.add_argument("--no-thinking", action="store_true",
                     help="serve with thinking off (faster first token, no reasoning field) — "
                          "handy for chat/RP frontends that do not surface reasoning")
+    ap.add_argument("--reasoning-effort", default=None, type=_effort_arg,
+                    metavar="{" + ",".join(REASONING_EFFORTS) + "}",
+                    help="default thinking depth on checkpoints whose template supports it "
+                         "(Qwen3.8+; older templates ignore it). Clients override per "
+                         "request with reasoning_effort, reasoning.effort, "
+                         "thinking.budget_tokens, or chat_template_kwargs")
     ap.add_argument("--no-warmup", action="store_true",
                     help="skip the startup dummy decode (first request will be slow)")
     ap.add_argument(
@@ -1264,6 +1345,9 @@ def main():
     if a.no_thinking:  # explicit flag beats the server default, request still wins
         a.chat_template_kwargs = {**a.chat_template_kwargs,
                                   "enable_thinking": False, "preserve_thinking": False}
+    if a.reasoning_effort:  # an explicit --chat-template-kwargs entry still wins
+        a.chat_template_kwargs = {"reasoning_effort": a.reasoning_effort,
+                                  **a.chat_template_kwargs}
     resolve_max_seq(a)
     apply_gpu_pin(a)
     if not a.no_version_check:

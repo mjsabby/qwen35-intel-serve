@@ -126,6 +126,55 @@ check(r1 + r2 + r3 == "x" and c1 + c2 + c3 == "y",
       "thinking markers may cross stream pieces")
 
 
+# Reasoning effort: each SDK spells it differently and they all have to land on
+# the one template kwarg Qwen3.8 reads.
+from serve.server import (normalize_reasoning_effort, request_reasoning,
+                          template_kwargs)
+
+
+class _Defaults:
+    chat_template_kwargs: dict = {}
+
+
+check(normalize_reasoning_effort(" XHigh ") == "xhigh"
+      and normalize_reasoning_effort(None) is None,
+      "reasoning_effort tolerates case and whitespace")
+check(normalize_reasoning_effort("high") == "xhigh"
+      and normalize_reasoning_effort("minimal") == "low",
+      "OpenAI's enum maps onto Qwen's ladder")
+try:
+    normalize_reasoning_effort("turbo")
+    rejected = False
+except ValueError:
+    rejected = True
+check(rejected, "an unknown reasoning_effort is rejected, not forwarded")
+
+check(request_reasoning({"reasoning_effort": "low"}) == {"reasoning_effort": "low"},
+      "OpenAI chat completions reasoning_effort")
+check(request_reasoning({"reasoning": {"effort": "medium"}})
+      == {"reasoning_effort": "medium"},
+      "OpenAI Responses reasoning.effort")
+check(request_reasoning({"thinking": {"type": "enabled", "budget_tokens": 32000}})
+      == {"enable_thinking": True, "reasoning_effort": "xhigh"},
+      "Anthropic thinking budget buckets onto an effort")
+check(request_reasoning({"thinking": {"type": "disabled"}})
+      == {"enable_thinking": False, "preserve_thinking": False},
+      "Anthropic thinking:disabled turns thinking off")
+check(request_reasoning({}) == {}, "a request with no reasoning field says nothing")
+
+_d = _Defaults()
+check(template_kwargs({"reasoning_effort": "low"}, _d)["reasoning_effort"] == "low",
+      "top-level reasoning_effort reaches the template")
+check(template_kwargs({"reasoning_effort": "low",
+                       "chat_template_kwargs": {"reasoning_effort": "xhigh"}},
+                      _d)["reasoning_effort"] == "xhigh",
+      "explicit chat_template_kwargs beats the protocol field")
+check("reasoning_effort" not in template_kwargs({}, _d),
+      "an unset effort leaves the template's own default alone")
+check(template_kwargs({}, _d)["enable_thinking"] is True,
+      "thinking stays on by default")
+
+
 # Context slope: only full-attention K/V grows; MTP adds one such layer.
 from serve.chatlib import kv_bytes_per_token
 
