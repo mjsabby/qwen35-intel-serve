@@ -35,8 +35,9 @@ the serving path.
   text 3-D M-RoPE. Video preprocessing follows Qwen's frame sampling and
   timestamp expansion.
 - In-checkpoint MTP speculative decoding with a separate draft KV cache,
-  batched target verification, rejection rollback/replay, and exact or fast
-  verification modes.
+  batched target verification that reproduces plain decoding bitwise on
+  9B/27B, device-side greedy argmax, and a recurrent-state-only rollback on
+  partial rejection.
 - OpenAI Chat Completions, legacy Completions, Responses, and Anthropic
   Messages APIs with SSE streaming, cancellation, authentication, CORS,
   metrics, and request tracing.
@@ -140,17 +141,35 @@ No assistant checkpoint is needed: both Qwen3.6 checkpoints contain an
 ```bash
 /home/muks/torch/bin/python -m serve.server \
   --model Qwen/Qwen3.6-27B --gpus 2 \
-  --mtp --draft-k 4 --port 8080
+  --mtp --port 8080
 ```
 
-Fast oneDNN verification is the default. `--mtp-exact` selects the
-bitwise-neutral tiled verifier. MTP preserves plain greedy output and
-sampling uses target-model acceptance/rejection. It is workload-dependent:
-on the measured 27B BF16 chat case it raised decode from 17.0 to 44.7 tok/s
-at 89.3% acceptance; 35B-A3B's already-cheap active-expert decode was faster
-without MTP on the short measured case. Image and video input currently use
-the plain engine. For 27B, use BF16+MTP for throughput; use Q8 without MTP
-when maximum context or a one-card deployment matters.
+Each round drafts `--draft-k` tokens (default 6) with the MTP head and
+verifies them in one target forward. Verification reproduces plain T=1
+decoding bit for bit -- its oneDNN GEMMs are row-invariant and its
+attention runs the decode kernel one row at a time -- on checkpoints whose
+decode projections also run on oneDNN (hidden size >= 4096: 9B, 27B); the
+0.8B/2B decode keeps faster hand-written GEMVs, so there verification agrees
+within the oneDNN tier's band instead. A partial rejection rewinds only the
+Gated DeltaNet state, replaying conv + scan over the accepted rows instead
+of re-running the backbone, and a round cut off by a client disconnect is
+discarded before the next request reuses the cache. On 27B greedy MTP output
+is therefore identical to plain greedy output (`tools/spec_exact.sh` gates
+this token by token and logit by logit); sampling uses target-model
+acceptance/rejection. Plain greedy requests never download logit rows: the
+draft and verify argmaxes run on the device.
+
+Measured on 27B BF16, 2 cards, real chat prompts, 144 generated tokens,
+against 18.8 tok/s for T=1 decoding on the same engine (19.2 tok/s plain):
+code 55.5, reasoning 55.3, code edit 68.1, prose 35.2 tok/s at k=6; at a
+91.5K-token context 32.0 vs 16.0 tok/s (k=4). The
+gain is workload-dependent: low-acceptance text gains least. `--mtp-exact`
+verifies with the tiled hand-written matmuls instead of oneDNN; it is much
+slower and, unlike the default, not bitwise equal to plain decoding, so it
+only serves A/B work. Image and
+video input currently use the plain engine. For 27B, use BF16+MTP for
+throughput; use Q8 without MTP when maximum context or a one-card deployment
+matters (27B Q8 MTP helps only high-acceptance text, at k=2-4).
 
 ## Image and video
 

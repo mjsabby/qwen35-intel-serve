@@ -862,6 +862,17 @@ void GpuModel::allocate_caches()
                 l.gdn_state.push_back(be_.alloc(d, state_bytes));
                 l.gdn_conv_snapshot.push_back(be_.alloc(d, conv_bytes));
                 l.gdn_state_snapshot.push_back(be_.alloc(d, state_bytes));
+                if (mtp_enabled_)
+                {
+                    // Sized for the widest verify block (logits_rows_):
+                    // 15.6 MiB per card on 27B.
+                    l.gdn_verify_raw.push_back(
+                        be_.alloc(d, logits_rows_ * Cl * kB16));
+                    l.gdn_verify_beta.push_back(
+                        be_.alloc(d, logits_rows_ * nvl * kB16));
+                    l.gdn_verify_a.push_back(
+                        be_.alloc(d, logits_rows_ * nvl * kB16));
+                }
             }
         }
     }
@@ -902,6 +913,7 @@ void GpuModel::allocate_scratch()
                         static_cast<int64_t>(cfg_.num_experts / g_)})
             : 0;
     scratch_.resize(static_cast<size_t>(g_));
+    argmax_host_.resize(static_cast<size_t>(g_ * logits_rows_));
     if (mtp_enabled_)
     {
         mtp_prev_backbone_.resize(static_cast<size_t>(g_));
@@ -980,6 +992,7 @@ void GpuModel::allocate_scratch()
                 be_.alloc(d, max_features * H * kB16);
         }
         s.logits = be_.alloc(d, logits_rows_ * Vs * 4);
+        argmax_keys_.push_back(be_.alloc(d, logits_rows_ * 8));
         if (mtp_enabled_)
         {
             mtp_prev_backbone_[static_cast<size_t>(d)] =
@@ -1020,6 +1033,7 @@ void GpuModel::reset_cache()
     cache_len_ = 0;
     snapshot_len_ = -1;
     last_rows_ = 0;
+    verify_rows_ = 0;
     position_delta_ = 0;
     mtp_cache_len_ = 0;
     if (mtp_enabled_)
@@ -1077,6 +1091,10 @@ void GpuModel::restore_snapshot()
         }
     }
     cache_len_ = snapshot_len_;
+    verify_rows_ = 0;
+    // MTP rows past the restored head were speculative (drafts or a verify
+    // block's commit-to-be); the next MTP prefill must start at the head.
+    mtp_cache_len_ = std::min(mtp_cache_len_, cache_len_);
 }
 
 void GpuModel::set_cache_len(int64_t n)
@@ -1510,7 +1528,7 @@ const Buf &GpuModel::rope_for_chunk(int dev, int64_t T,
 
 void GpuModel::forward_core(const int32_t *ids, int64_t T,
                             const int64_t *positions3,
-                            const int32_t *media_rows)
+                            const int32_t *media_rows, bool verify)
 {
     if (T < 1 || T > chunk_)
     {
@@ -1520,6 +1538,10 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
     {
         throw std::runtime_error("gpu: context exceeds max_seq");
     }
+    // A verify block keeps its recurrent inputs for rollback_verify; any
+    // other forward invalidates the capture.
+    const bool capture = verify && mtp_enabled_ && T > 1 && T <= logits_rows_;
+    verify_rows_ = capture ? T : 0;
 
     const int64_t H = cfg_.hidden_size;
     const int64_t D = cfg_.head_dim;
@@ -1654,11 +1676,22 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
                 }
                 if (!probe().attn_core)
                 {
-                    be_.attention(d, q, l.k_cache[static_cast<size_t>(d)],
-                                  l.v_cache[static_cast<size_t>(d)], s.attn,
-                                  T, cache_len_, cache_len_ + T,
-                                  static_cast<int>(Nl), static_cast<int>(Kl),
-                                  static_cast<int>(D), 0, 0);
+                    if (verify)
+                    {
+                        attention_decode_rows(
+                            d, q, l.k_cache[static_cast<size_t>(d)],
+                            l.v_cache[static_cast<size_t>(d)], s.attn, T,
+                            cache_len_);
+                    }
+                    else
+                    {
+                        be_.attention(d, q, l.k_cache[static_cast<size_t>(d)],
+                                      l.v_cache[static_cast<size_t>(d)],
+                                      s.attn, T, cache_len_, cache_len_ + T,
+                                      static_cast<int>(Nl),
+                                      static_cast<int>(Kl),
+                                      static_cast<int>(D), 0, 0);
+                    }
                 }
                 if (!probe().attn_mm)
                 {
@@ -1673,7 +1706,13 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
                 // followed by gdn_z, so the scan stages read views of it. At
                 // T > 1 the rows would interleave, so the two halves stay
                 // separate and the weight is used as two row-offset views.
-                const Buf raw_in = T == 1 ? s.gdn_qkvz : s.gdn_raw;
+                // A verify block (always T > 1) keeps the scan inputs in the
+                // layer's capture buffers for rollback_verify.
+                const size_t di = static_cast<size_t>(d);
+                const Buf raw = capture ? l.gdn_verify_raw[di] : s.gdn_raw;
+                const Buf beta = capture ? l.gdn_verify_beta[di] : s.gdn_beta;
+                const Buf alpha = capture ? l.gdn_verify_a[di] : s.gdn_a;
+                const Buf raw_in = T == 1 ? s.gdn_qkvz : raw;
                 const Buf z_in =
                     T == 1 ? view(s.gdn_qkvz, Cl * kB16) : s.gdn_z;
                 if (!probe().gdn_mm)
@@ -1687,7 +1726,7 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
                     else
                     {
                         mm(d, s.xn, l.gdn_qkv[static_cast<size_t>(d)], 0,
-                           s.gdn_raw, T, H, Cl);
+                           raw, T, H, Cl);
                         mm(d, s.xn, l.gdn_qkv[static_cast<size_t>(d)], Cl,
                            s.gdn_z, T, H, Vdl);
                     }
@@ -1697,26 +1736,26 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
                         {
                             mm(d, s.xn,
                                l.gdn_ba[static_cast<size_t>(d)], 0,
-                               s.gdn_beta, T, H, nvl);
+                               beta, T, H, nvl);
                             mm(d, s.xn,
                                l.gdn_ba[static_cast<size_t>(d)], nvl,
-                               s.gdn_a, T, H, nvl);
+                               alpha, T, H, nvl);
                         }
                         else
                         {
                             mm_split(
                                 d, s.xn,
                                 l.gdn_ba[static_cast<size_t>(d)],
-                                s.gdn_beta, nvl, s.gdn_a, nvl, Buf{}, 0,
+                                beta, nvl, alpha, nvl, Buf{}, 0,
                                 T, H);
                         }
                     }
                     else
                     {
                         mm(d, s.xn, l.gdn_ba[static_cast<size_t>(d)], 0,
-                           s.gdn_beta, T, H, nvl);
+                           beta, T, H, nvl);
                         mm(d, s.xn, l.gdn_ba[static_cast<size_t>(d)], nvl,
-                           s.gdn_a, T, H, nvl);
+                           alpha, T, H, nvl);
                     }
                 }
                 if (!probe().gdn_conv)
@@ -1729,7 +1768,7 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
                 if (!probe().gdn_scan)
                 {
                     be_.gdn_recurrent(
-                        d, s.gdn_conv, z_in, s.gdn_beta, s.gdn_a,
+                        d, s.gdn_conv, z_in, beta, alpha,
                         l.gdn_A_log[static_cast<size_t>(d)],
                         l.gdn_dt_bias[static_cast<size_t>(d)],
                         l.gdn_norm[static_cast<size_t>(d)],
@@ -1820,8 +1859,30 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
     last_rows_ = T;
 }
 
+// Attention of a short query block, one row at a time through the T == 1
+// decode kernel. Every row's key/value is already in the cache, so row t is an
+// ordinary decode query against S0 + t + 1 keys: bitwise what sequential
+// decode computes, which the T > 1 tiers (GEMM/flash) are not -- and faster
+// than them at depth, where they re-read K/V once per query head.
+void GpuModel::attention_decode_rows(int dev, const Buf &q, const Buf &k_cache,
+                                     const Buf &v_cache, const Buf &out,
+                                     int64_t T, int64_t S0)
+{
+    const int64_t D = cfg_.head_dim;
+    const int64_t Nl = cfg_.num_heads / g_;
+    const int64_t Kl = cfg_.num_kv_heads / g_;
+    const int64_t row_bytes = Nl * D * kB16;
+    for (int64_t t = 0; t < T; ++t)
+    {
+        be_.attention(dev, view(q, t * row_bytes), k_cache, v_cache,
+                      view(out, t * row_bytes), 1, S0 + t, S0 + t + 1,
+                      static_cast<int>(Nl), static_cast<int>(Kl),
+                      static_cast<int>(D), 0, 0);
+    }
+}
+
 void GpuModel::mtp_prefill_chunk(const int32_t *ids, int64_t T,
-                                 bool update_previous)
+                                 bool update_previous, bool decode_attention)
 {
     if (!mtp_enabled_)
     {
@@ -1896,7 +1957,7 @@ void GpuModel::mtp_prefill_chunk(const int32_t *ids, int64_t T,
         mm(d, mtp_concat_[di], mtp_fc_[di], 0, s.h, T, 2 * H, H);
     }
 
-    mtp_layer_forward(T);
+    mtp_layer_forward(T, decode_attention);
 
     for (int d = 0; d < g_; ++d)
     {
@@ -1915,7 +1976,7 @@ void GpuModel::mtp_prefill_chunk(const int32_t *ids, int64_t T,
     }
 }
 
-void GpuModel::mtp_layer_forward(int64_t T)
+void GpuModel::mtp_layer_forward(int64_t T, bool decode_attention)
 {
     if (T < 1 || T > chunk_ || mtp_cache_len_ + T > max_seq_)
     {
@@ -1989,11 +2050,20 @@ void GpuModel::mtp_layer_forward(int64_t T)
             view(l.v_cache[static_cast<size_t>(d)],
                  mtp_cache_len_ * KlD * kB16),
             T * KlD * kB16);
-        be_.attention(d, q, l.k_cache[static_cast<size_t>(d)],
-                      l.v_cache[static_cast<size_t>(d)], s.attn,
-                      T, mtp_cache_len_, mtp_cache_len_ + T,
-                      static_cast<int>(Nl), static_cast<int>(Kl),
-                      static_cast<int>(D), 0, 0);
+        if (decode_attention)
+        {
+            attention_decode_rows(d, q, l.k_cache[static_cast<size_t>(d)],
+                                  l.v_cache[static_cast<size_t>(d)], s.attn,
+                                  T, mtp_cache_len_);
+        }
+        else
+        {
+            be_.attention(d, q, l.k_cache[static_cast<size_t>(d)],
+                          l.v_cache[static_cast<size_t>(d)], s.attn,
+                          T, mtp_cache_len_, mtp_cache_len_ + T,
+                          static_cast<int>(Nl), static_cast<int>(Kl),
+                          static_cast<int>(D), 0, 0);
+        }
         be_.sigmoid_mul(d, s.attn, gate, T, NlD, false);
         mm(d, s.attn, l.o[static_cast<size_t>(d)], 0,
            s.red_f32, T, NlD, H, true);
@@ -2067,7 +2137,9 @@ void GpuModel::mtp_layer_forward(int64_t T)
     mtp_cache_len_ += T;
 }
 
-void GpuModel::mtp_head(const std::vector<Buf> &hidden, float *out)
+// Head of one MTP row: its greedy token (first-max argmax on the device),
+// plus its logits in `out` [vocab] when requested.
+int32_t GpuModel::mtp_head(const std::vector<Buf> &hidden, float *out)
 {
     const int64_t H = cfg_.hidden_size;
     const int64_t V = cfg_.vocab_size;
@@ -2087,16 +2159,23 @@ void GpuModel::mtp_head(const std::vector<Buf> &hidden, float *out)
                      head_[static_cast<size_t>(d)].bf16, s.logits,
                      1, H, Vs, 0.0f);
         }
+        be_.argmax_rows_f32(d, s.logits, 1, Vs,
+                            argmax_keys_[static_cast<size_t>(d)]);
     }
-    for (int d = 0; d < g_; ++d)
+    if (out)
     {
-        be_.sync(d);
-        be_.download(scratch_[static_cast<size_t>(d)].logits,
-                     out + d * Vs, Vs * 4);
+        for (int d = 0; d < g_; ++d)
+        {
+            be_.download(scratch_[static_cast<size_t>(d)].logits,
+                         out + d * Vs, Vs * 4);
+        }
     }
+    int32_t best = -1;
+    read_argmax(1, &best);
+    return best;
 }
 
-void GpuModel::mtp_step(int32_t token, float *logits)
+int32_t GpuModel::mtp_step(int32_t token, float *logits)
 {
     const int64_t H = cfg_.hidden_size;
     const int64_t Vs = cfg_.vocab_size / g_;
@@ -2153,7 +2232,7 @@ void GpuModel::mtp_step(int32_t token, float *logits)
                     mtp_chain_[di], 1, H,
                     static_cast<float>(cfg_.rms_norm_eps));
     }
-    mtp_head(mtp_chain_, logits);
+    return mtp_head(mtp_chain_, logits);
 }
 
 void GpuModel::mtp_draft(int32_t pending, int k, int32_t *drafts,
@@ -2180,31 +2259,15 @@ void GpuModel::mtp_draft(int32_t pending, int k, int32_t *drafts,
     // Discard a prior unverified chain by logically rewinding its full-
     // attention cache. Rows at and beyond this point are overwritten below.
     mtp_cache_len_ = cache_len_;
-    std::vector<float> local;
-    if (!draft_logits)
-    {
-        local.resize(static_cast<size_t>(cfg_.vocab_size));
-    }
     int32_t token = pending;
     for (int i = 0; i < k; ++i)
     {
-        float *row =
-            draft_logits
-                ? draft_logits +
-                      static_cast<int64_t>(i) * cfg_.vocab_size
-                : local.data();
-        mtp_step(token, row);
-        int32_t best = 0;
-        for (int32_t v = 1; v < cfg_.vocab_size; ++v)
-        {
-            if (row[static_cast<size_t>(v)] >
-                row[static_cast<size_t>(best)])
-            {
-                best = v;
-            }
-        }
-        drafts[i] = best;
-        token = best;
+        token = mtp_step(token, draft_logits
+                                    ? draft_logits +
+                                          static_cast<int64_t>(i) *
+                                              cfg_.vocab_size
+                                    : nullptr);
+        drafts[i] = token;
     }
 }
 
@@ -2247,7 +2310,10 @@ void GpuModel::mtp_commit_rows(
 
     // Recompute committed MTP rows from target hiddens, rather than retaining
     // the approximate draft chain. K/V rows beyond base_start are simply
-    // overwritten; mtp_prev_backbone_ still carries h_{base_start-1}.
+    // overwritten; mtp_prev_backbone_ still carries h_{base_start-1}. A
+    // committed block is verify-sized, so its attention runs the decode
+    // kernel per row: within ~0.2 ms of the T > 1 tiers when shallow, several
+    // times cheaper deep in the context.
     for (int d = 0; d < g_; ++d)
     {
         be_.copy_d2d(mtp_target_hidden_[static_cast<size_t>(d)],
@@ -2255,7 +2321,7 @@ void GpuModel::mtp_commit_rows(
                      n * cfg_.hidden_size * kB16);
     }
     mtp_cache_len_ = base_start;
-    mtp_prefill_chunk(committed_ids.data(), n, true);
+    mtp_prefill_chunk(committed_ids.data(), n, true, true);
 }
 
 void GpuModel::head_rows(int64_t row0, int64_t rows, float *out)
@@ -2325,12 +2391,76 @@ void GpuModel::head_rows(int64_t row0, int64_t rows, float *out)
     }
 }
 
+// Greedy tokens of head rows [row0, row0 + rows): first-max argmax on each
+// card's vocab shard, so only 8 bytes per row and card cross PCIe.
+void GpuModel::head_rows_argmax(int64_t row0, int64_t rows, int32_t *best)
+{
+    const int64_t H = cfg_.hidden_size;
+    const int64_t Vs = cfg_.vocab_size / g_;
+    if (rows < 1 || rows > logits_rows_)
+    {
+        throw std::runtime_error("gpu: argmax rows exceed the logits scratch");
+    }
+    for (int d = 0; d < g_; ++d)
+    {
+        Scratch &s = scratch_[static_cast<size_t>(d)];
+        be_.rmsnorm(d, view(s.h, row0 * H * kB16),
+                    final_norm_[static_cast<size_t>(d)], s.xn, rows, H,
+                    static_cast<float>(cfg_.rms_norm_eps));
+        if (head_[static_cast<size_t>(d)].q8)
+        {
+            be_.head_q8(d, s.xn, head_[static_cast<size_t>(d)].q8, s.logits,
+                        rows, H, Vs, 0.0f);
+        }
+        else
+        {
+            be_.head(d, s.xn, head_[static_cast<size_t>(d)].bf16, s.logits,
+                     rows, H, Vs, 0.0f);
+        }
+        be_.argmax_rows_f32(d, s.logits, rows, Vs,
+                            argmax_keys_[static_cast<size_t>(d)]);
+    }
+    read_argmax(rows, best);
+}
+
+// Merge the per-shard argmax keys of `rows` rows into vocabulary ids. Card d
+// holds ids [d * Vs, (d + 1) * Vs), so on equal maxima the lower card wins:
+// the global first-max, as a scan of the concatenated row would answer.
+void GpuModel::read_argmax(int64_t rows, int32_t *best)
+{
+    const int64_t Vs = cfg_.vocab_size / g_;
+    for (int d = 0; d < g_; ++d)
+    {
+        be_.download(argmax_keys_[static_cast<size_t>(d)],
+                     argmax_host_.data() + d * logits_rows_, rows * 8);
+    }
+    for (int64_t r = 0; r < rows; ++r)
+    {
+        uint64_t key = argmax_host_[static_cast<size_t>(r)];
+        int64_t id = argmax_key_index(key);
+        for (int d = 1; d < g_; ++d)
+        {
+            const uint64_t other =
+                argmax_host_[static_cast<size_t>(d * logits_rows_ + r)];
+            if (argmax_key_order(other) > argmax_key_order(key))
+            {
+                key = other;
+                id = d * Vs + argmax_key_index(other);
+            }
+        }
+        best[r] = static_cast<int32_t>(id);
+    }
+}
+
 void GpuModel::forward_logits_f32(const std::vector<int32_t> &ids, float *out)
 {
     if (ids.empty())
     {
         throw std::runtime_error("gpu: empty input");
     }
+    // A draft chain that was never verified (its round was abandoned) only
+    // ever wrote MTP rows past the target head: discard it before appending.
+    mtp_cache_len_ = std::min(mtp_cache_len_, cache_len_);
     int64_t off = 0;
     while (off < static_cast<int64_t>(ids.size()))
     {
@@ -2363,16 +2493,16 @@ void GpuModel::forward_all_f32(const std::vector<int32_t> &ids, float *out)
     }
 }
 
-void GpuModel::forward_verify_f32(const std::vector<int32_t> &ids, float *out)
+void GpuModel::verify_block(const std::vector<int32_t> &ids)
 {
-    if (!mtp_enabled_ || ids.empty() ||
+    if (!mtp_enabled_ || ids.size() < 2 ||
         static_cast<int64_t>(ids.size()) > logits_rows_)
     {
         throw std::runtime_error("gpu: invalid speculative verify block");
     }
     const int64_t H = cfg_.hidden_size;
     const int64_t n = static_cast<int64_t>(ids.size());
-    forward_core(ids.data(), n);
+    forward_core(ids.data(), n, nullptr, nullptr, true);
     for (int d = 0; d < g_; ++d)
     {
         be_.copy_d2d(
@@ -2380,35 +2510,82 @@ void GpuModel::forward_verify_f32(const std::vector<int32_t> &ids, float *out)
             mtp_target_hidden_[static_cast<size_t>(d)],
             n * H * kB16);
     }
-    head_rows(0, n, out);
 }
 
-void GpuModel::forward_verify_sequential_f32(
-    const std::vector<int32_t> &ids, float *out)
+void GpuModel::forward_verify_f32(const std::vector<int32_t> &ids, float *out)
 {
-    if (!mtp_enabled_ || ids.empty() ||
-        static_cast<int64_t>(ids.size()) > logits_rows_)
+    verify_block(ids);
+    head_rows(0, static_cast<int64_t>(ids.size()), out);
+}
+
+void GpuModel::forward_verify_argmax(const std::vector<int32_t> &ids,
+                                     int32_t *best_rows)
+{
+    verify_block(ids);
+    head_rows_argmax(0, static_cast<int64_t>(ids.size()), best_rows);
+}
+
+void GpuModel::verify_logits_row(int64_t row, float *out)
+{
+    const int64_t Vs = cfg_.vocab_size / g_;
+    if (row < 0 || row >= verify_rows_)
     {
-        throw std::runtime_error("gpu: invalid sequential verify block");
+        throw std::runtime_error("gpu: no such verified logits row");
     }
-    const int64_t H = cfg_.hidden_size;
-    const int64_t V = cfg_.vocab_size;
-    for (int64_t i = 0; i < static_cast<int64_t>(ids.size()); ++i)
+    for (int d = 0; d < g_; ++d)
     {
-        forward_core(&ids[static_cast<size_t>(i)], 1);
+        be_.download(view(scratch_[static_cast<size_t>(d)].logits,
+                          row * Vs * 4),
+                     out + d * Vs, Vs * 4);
+    }
+}
+
+void GpuModel::rollback_verify(int64_t keep)
+{
+    if (snapshot_len_ < 0 || verify_rows_ < 2 || keep < 1 ||
+        keep > verify_rows_ || cache_len_ != snapshot_len_ + verify_rows_)
+    {
+        throw std::runtime_error(
+            "gpu: verify rollback without its captured block");
+    }
+    const int64_t nkl = cfg_.linear_num_key_heads / g_;
+    const int64_t nvl = cfg_.linear_num_value_heads / g_;
+    const int64_t dk = cfg_.linear_key_head_dim;
+    const int64_t dv = cfg_.linear_value_head_dim;
+    const int64_t Cl = 2 * nkl * dk + nvl * dv;
+    for (LayerBufs &l : layers_)
+    {
+        if (!l.linear)
+        {
+            continue;
+        }
         for (int d = 0; d < g_; ++d)
         {
-            be_.copy_d2d(
-                scratch_[static_cast<size_t>(d)].h,
-                view(mtp_target_hidden_[static_cast<size_t>(d)],
-                     i * H * kB16),
-                H * kB16);
+            const size_t di = static_cast<size_t>(d);
+            Scratch &s = scratch_[di];
+            be_.copy_d2d(l.gdn_conv_snapshot[di], l.gdn_conv_state[di],
+                         l.gdn_conv_state[di].bytes);
+            be_.copy_d2d(l.gdn_state_snapshot[di], l.gdn_state[di],
+                         l.gdn_state[di].bytes);
+            // Conv and scan are causal and row-sequential, so the kept prefix
+            // replays to bitwise the state the verify block passed through.
+            // z only gates the (discarded) output, never the state, so the
+            // scan may read whatever the shared z scratch holds.
+            be_.gdn_conv_silu(d, l.gdn_verify_raw[di], l.gdn_conv_w[di],
+                              l.gdn_conv_state[di], s.gdn_conv, keep, Cl,
+                              cfg_.linear_conv_kernel_dim);
+            be_.gdn_recurrent(d, s.gdn_conv, s.gdn_z, l.gdn_verify_beta[di],
+                              l.gdn_verify_a[di], l.gdn_A_log[di],
+                              l.gdn_dt_bias[di], l.gdn_norm[di],
+                              l.gdn_state[di], s.gdn_out, keep,
+                              static_cast<int>(nkl), static_cast<int>(nvl),
+                              static_cast<int>(dk), static_cast<int>(dv),
+                              static_cast<float>(cfg_.rms_norm_eps));
         }
-        head_rows(0, 1, out + i * V);
     }
-    // mtp_commit_rows consumes the captured block, not the one-row shared
-    // scratch left by the final decode step.
-    last_rows_ = static_cast<int64_t>(ids.size());
+    cache_len_ = snapshot_len_ + keep;
+    last_rows_ = keep;
+    verify_rows_ = 0;
 }
 
 void GpuModel::forward_vision_f32(

@@ -1,12 +1,15 @@
 """Qwen3.5/3.6 in-checkpoint MTP decoding over libqwen-intel-serve.so.
 
-SpecEngine.prefill(ids) -> next-token logits; SpecEngine.round(pending, k) ->
-(committed_tokens, next_logits, n_accepted). The draft is the checkpoint's
-``mtp.*`` decoder layer/head, with its own KV cache and Qwen target-hidden
-pairing. The target verifies a block with the fast oneDNN prefill tier by
-default; ``fast_verify=False`` selects bitwise-neutral tiled verification.
-Partial rejection restores recurrent state and replays accepted target rows,
-so the committed cache has the same canonical T=1 state as plain serving.
+SpecEngine.prefill(ids) -> next-token logits; SpecEngine.round(k) ->
+(committed_tokens, n_accepted). The draft is the checkpoint's ``mtp.*``
+decoder layer/head, with its own KV cache and Qwen target-hidden pairing. The
+target verifies a block with the fast oneDNN prefill tier by default, which
+reproduces sequential T=1 decode row by row (row-invariant GEMMs, the decode
+attention kernel per row) -- bitwise where T=1 projections also run on oneDNN
+(hidden >= 4096); ``fast_verify=False`` selects tiled matmuls instead. Partial
+rejection rewinds only the recurrent DeltaNet state and replays it over the
+accepted rows, so the committed cache matches what the verify computed for
+them -- for plain greedy on 9B/27B, exactly plain decoding.
 
 The optional ``assistant_model`` argument is a hidden compatibility field;
 production MTP comes from the base checkpoint itself.
@@ -50,6 +53,10 @@ class SpecEngine:
         L.oracle_spec_draft.restype = ctypes.c_int
         L.oracle_spec_draft.argtypes = [ctypes.c_void_p, ctypes.c_int,
                                         ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_float)]
+        L.oracle_spec_draft_greedy.restype = ctypes.c_int
+        L.oracle_spec_draft_greedy.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                               ctypes.POINTER(ctypes.c_int32),
+                                               ctypes.POINTER(ctypes.c_int32)]
         # step-wise draft (Leviathan rejection sampling: caller samples the chain)
         L.oracle_spec_has_draft_logits.restype = ctypes.c_int
         L.oracle_spec_has_draft_logits.argtypes = [ctypes.c_void_p]
@@ -85,6 +92,7 @@ class SpecEngine:
         self._committed = (ctypes.c_int32 * (self._k_cap + 1))()
         self._nc = ctypes.c_int()
         self._drafts = (ctypes.c_int32 * self._k_cap)()
+        self._best = (ctypes.c_int32 * (self._k_cap + 1))()
         self._rows = np.empty((self._k_cap + 1, self.vocab), dtype=np.float32)
         self._drow = np.empty(self.vocab, dtype=np.float32)  # one draft-logits row
         # Step-wise draft support: the E-series masked-embedder head never
@@ -196,17 +204,17 @@ class SpecEngine:
         self.tokens = ids  # provisional (prompt); generation extends / invalidates
         return self._logits
 
-    def round(self, k: int) -> tuple[list[int], np.ndarray, int]:
+    def round(self, k: int) -> tuple[list[int], int]:
+        """One greedy round (device-side argmax throughout): returns the
+        committed tokens (pending lead + accepted drafts) and n_accepted."""
         if k > self._k_cap:
             raise ValueError(f"k={k} exceeds cap {self._k_cap}")
-        acc = self._L.oracle_spec_round(
-            self._h, int(k), self._committed,
-            ctypes.byref(self._nc),
-            self._logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+        acc = self._L.oracle_spec_round(self._h, int(k), self._committed,
+                                        ctypes.byref(self._nc), None)
         if acc < 0:
             raise RuntimeError(f"spec_round: {self._L.oracle_last_error().decode()}")
         n = self._nc.value
-        return [self._committed[i] for i in range(n)], self._logits, acc
+        return [self._committed[i] for i in range(n)], acc
 
     # ---- sampling-preserving accept: caller runs the accept rule (see spec_stream) ----
     def set_pending(self, token: int) -> None:
@@ -223,6 +231,16 @@ class SpecEngine:
         if r < 0:
             raise RuntimeError(f"spec_draft: {self._L.oracle_last_error().decode()}")
         return [self._drafts[i] for i in range(k)], self._rows[:k + 1]
+
+    def draft_greedy(self, k: int) -> tuple[list[int], list[int]]:
+        """draft() for plain greedy decoding: (drafts[k], best[k+1]) where
+        best[j] is the target's greedy token after block[j], argmax'd on the
+        device -- the same ids argmax(rows[j]) gives, with no logits moved."""
+        if k > self._k_cap:
+            raise ValueError(f"k={k} exceeds cap {self._k_cap}")
+        if self._L.oracle_spec_draft_greedy(self._h, int(k), self._drafts, self._best) < 0:
+            raise RuntimeError(f"spec_draft: {self._L.oracle_last_error().decode()}")
+        return [self._drafts[i] for i in range(k)], [self._best[i] for i in range(k + 1)]
 
     def draft_step(self, i: int, tok: int) -> np.ndarray:
         """Advance the draft chain by `tok` (i==0: the pending lead) and return
@@ -383,6 +401,7 @@ def spec_stream(spec: SpecEngine, tokenizer, prompt_ids: list[int], gp, k: int =
 
     use_lev = (getattr(spec, "has_draft_logits", False) and gp.sampling.temperature > 0
                and gp.sampling.top_logprobs == 0)
+    device_greedy = grammar is None and sampler.plain_greedy
     done = False
     accepted_total = drafted_total = rounds = 0
     while len(out_ids) < max_tokens and not done:
@@ -453,12 +472,22 @@ def spec_stream(spec: SpecEngine, tokenizer, prompt_ids: list[int], gp, k: int =
             # Fallback: the C++/argmax drafts are unmasked, but the target is
             # host-sampled UNDER the mask, so an illegal draft can never equal
             # it and is always rejected -> the committed output still obeys the
-            # grammar (temp 0 stays bit-exact to plain masked greedy).
-            drafts, rows = spec.draft(k)
+            # grammar (temp 0 stays bit-exact to plain masked greedy). Plain
+            # greedy needs only each target row's argmax, so it is taken on the
+            # device and no logit rows cross PCIe.
+            if device_greedy:
+                drafts, best = spec.draft_greedy(k)
+            else:
+                drafts, rows = spec.draft(k)
+
+            def target(j):
+                if device_greedy:
+                    return best[j], None
+                return sampler.sample(rows[j], recent, mask=gmask())
             rounds += 1
             drafted_total += len(drafts)
             accepted = 0
-            t, t_lp = sampler.sample(rows[0], recent, mask=gmask())  # target after pending (row 0)
+            t, t_lp = target(0)  # target after pending (row 0)
             while accepted < k and drafts[accepted] == t:
                 stop, piece = emit(drafts[accepted], t_lp)
                 if piece:
@@ -471,7 +500,7 @@ def spec_stream(spec: SpecEngine, tokenizer, prompt_ids: list[int], gp, k: int =
                 if len(out_ids) >= max_tokens:
                     done = True
                     break
-                t, t_lp = sampler.sample(rows[accepted], recent, mask=gmask())  # next target (bonus at accepted==k)
+                t, t_lp = target(accepted)  # next target (bonus at accepted==k)
             spec.commit(accepted, int(t))  # t = correction (mismatch) or bonus (all accepted)
             accepted_total += accepted
             pending, pending_lp = int(t), t_lp
@@ -526,7 +555,7 @@ def spec_greedy(spec: SpecEngine, prompt_ids: list[int], max_tokens: int, k: int
     spec.prefill(prompt_ids)
     out, accepted_total, drafted_total, rounds = [], 0, 0, 0
     while len(out) < max_tokens:
-        committed, _logits, acc = spec.round(k)
+        committed, acc = spec.round(k)
         rounds += 1
         accepted_total += acc
         drafted_total += k

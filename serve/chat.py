@@ -94,10 +94,11 @@ def main():
     ap.add_argument("--mtp", action="store_true",
                     help="use the checkpoint's in-model MTP head for speculative decoding")
     ap.add_argument("--mtp-exact", action="store_true",
-                    help="use bitwise-neutral target verification instead of the faster oneDNN tier")
+                    help="verify with the tiled hand-written matmuls instead of oneDNN "
+                         "(the default oneDNN verify already reproduces plain decoding bitwise)")
     ap.add_argument("--draft-assistant", default=None,
                     help=argparse.SUPPRESS)
-    ap.add_argument("--draft-k", type=int, default=4)
+    ap.add_argument("--draft-k", type=int, default=6)
     ap.add_argument("--draft-model", default=None,
                     help="independent small draft model -> classic speculative decode "
                          "(shares the target vocab; distribution-preserving)")

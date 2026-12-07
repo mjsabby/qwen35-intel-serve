@@ -41,6 +41,18 @@ inline Buf view(const Buf &b, int64_t byte_off)
     return Buf{static_cast<char *>(b.p) + byte_off, b.dev, b.bytes - byte_off};
 }
 
+// Decoding of Backend::argmax_rows_f32 keys. The high word alone orders the
+// row maxima (so shards compare by it); the low word is the complemented
+// first index of that maximum.
+inline uint32_t argmax_key_order(uint64_t key)
+{
+    return static_cast<uint32_t>(key >> 32);
+}
+inline int64_t argmax_key_index(uint64_t key)
+{
+    return static_cast<uint32_t>(~static_cast<uint32_t>(key));
+}
+
 // Q8_0 weight (serving tier, docs/gpu.md "Q8"): SOA repack of llama.cpp's
 // q8_0 — qs int8 [rows, D] quants, d f16 [rows, D/32] per-32-block scales.
 // Quantized at load from the bf16 checkpoint with the exact
@@ -615,6 +627,15 @@ class Backend
     // greedy tie margins). (value, -index) ordering is a total order, so the
     // reduction is order-independent — deterministic under any tree shape.
     virtual void top2_f32(int dev, const Buf &x, int64_t n, float *v1, int64_t *i1, float *v2) = 0;
+
+    // Row-wise greedy argmax for speculative decoding: for each of `rows` f32
+    // rows of x (length n, row stride n) writes one u64 key to out[row] whose
+    // high word orders like the row's maximum value and whose low word is the
+    // complement of its FIRST (lowest) index -- argmax_key_index() decodes it.
+    // The answer a host `>` scan gives: -0.0 ties +0.0 and NaN never wins.
+    // Enqueue only and allocation-free: the caller reserves `out` (8 B/row)
+    // before the allocation seal and reads it back with download().
+    virtual void argmax_rows_f32(int dev, const Buf &x, int64_t rows, int64_t n, const Buf &out) = 0;
 
     // ---- vision tower ops (twin semantics, src/vision.cpp) ----
 
