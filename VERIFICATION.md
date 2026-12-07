@@ -122,6 +122,7 @@ Qwen3.8-27B at two cards:
 | 147,456 with vision | real 146,853-token ingest + 4 needles | 0.60 / 1.83 GiB | 99.8 s ingest, 4/4, decode 15.03 tok/s at 147K |
 | 155,648 MTP (no vision tower) | `tools/spec_exact.sh` on a 147,360-token prompt | 0.68 / 0.68 GiB | rows / rollback / abandon ok, 96/96 bitwise, 25.64 vs 14.65 tok/s |
 | 155,648 MTP, batched verify attention | same, k = 4 / 6 / 8 | 0.62 / 0.62 GiB | rows / rollback / abandon ok, 96/96 bitwise at each k, 30.79 / 33.54 / 29.12 vs 14.66 tok/s |
+| 155,648 MTP, fused XMX decode attention | same, k = 4 / 6 / 8 | 0.67 / 0.67 GiB | rows / rollback / abandon ok, 96/96 bitwise at each k, 49.40 / 53.95 / 50.76 vs 16.06 tok/s |
 
 Batched verify attention (`attention_rows`) gives every verify or MTP-commit
 row the single-row decode kernels' arithmetic and changes only which rows
@@ -148,6 +149,39 @@ regression). Prewarm now reserves the tier's bound, and that run decodes at
 54.5 tok/s; a 65,000-token prompt at `--max-seq 98304` decodes at 51.2 tok/s.
 Plain 27B (GQA6, constant chunk) at the 188,416 text-only plan: pp512 / pp2048
 1776 / 2110 tok/s, decode 19.0 / 19.2 tok/s, 0.57 / 0.57 GiB free, unchanged.
+
+### Fused XMX decode attention
+
+The fused XMX kernel replaces the two-phase ESIMD kernels for Qwen decode
+attention, at `T == 1` and for verify rows. Plain decoding's numerics change
+once. The kernel is qualified the way the ESIMD tier was, against a direct
+f64 attention, and MTP keeps its bitwise gate.
+
+- **f64 component oracle** (`qwen-esimd-test`): BF16 Q/K/V for GQA4 and GQA6
+  at every split size (512/1024/2048), with near-uniform and peaked attention
+  and partial last tiles. Maximum output error is 1.0e-8 to 3.8e-7 against a
+  2e-5 gate. On identical inputs the ESIMD kernels measure 1.1e-8 to 7.7e-7.
+  The f32 probabilities enter P·V as three bf16 terms; with two terms the
+  error was 4–10× the ESIMD tier's on near-uniform attention.
+- **Rows vs `T == 1`** (`qwen-esimd-test`): blocks of 2 to 8 rows, with one
+  and two row groups and ragged split edges. Every row's partials are
+  bitwise equal to its own `T == 1` launch (0 differing partials, 6/6).
+- **`tools/spec_exact.sh`**, all bitwise:
+  - 27B and 9B shallow: 4 prompts × k = 4, 8 × stream / round / host,
+    144/144 each.
+  - 9B across the 32,768-key split change: k = 4, 6, 8.
+  - 27B at 91,557 and 147,360 tokens.
+- **Real 187,803-token ingest** at the sealed 188,416 text-only plan: 4/4
+  needles, seal held, 0.57 / 0.57 GiB free after prewarm (unchanged).
+- **Live API suite** (0.8B), plain and with `--mtp`: 65/65 each.
+
+Plain decode at depth on that run, against `ORACLE_QWEN_XMX=0` in the same
+session:
+
+| depth | 8K | 32K | 64K | 98K | 131K | 188K |
+|---|---:|---:|---:|---:|---:|---:|
+| ESIMD | 18.77 | 18.07 | 17.37 | 16.30 | 15.62 | 14.43 |
+| XMX | **19.20** | **18.48** | **17.62** | **17.38** | **16.92** | **16.01** |
 
 Free memory fell ~60 MiB over each long run with the seal held (driver-side,
 most likely compiled attention partitions); the 0.5 GiB planning reserve

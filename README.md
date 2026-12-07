@@ -175,8 +175,8 @@ draft and verify argmaxes run on the device.
 Measured on 27B BF16, 2 cards, real chat prompts, 144 generated tokens,
 against 18.8 tok/s for T=1 decoding on the same engine (19.2 tok/s plain):
 code 55.5, reasoning 55.3, code edit 68.1, prose 35.2 tok/s at k=6; at a
-91.5K-token context 39.6 vs 16.1 tok/s (k=6; 39.1 at k=4), and at a
-147K-token context 33.5 vs 14.7 tok/s (k=6). The
+91.5K-token context 56.4 vs 16.8 tok/s (k=6; 50.2 at k=4), and at a
+147K-token context 54.0 vs 16.1 tok/s (k=6). The
 gain is workload-dependent: low-acceptance text gains least. `--mtp-exact`
 verifies with the tiled hand-written matmuls instead of oneDNN; it is much
 slower and, unlike the default, not bitwise equal to plain decoding, so it
@@ -250,9 +250,9 @@ Measured on 2× B70, oneDNN enabled, strict allocation sealing:
 
 | model/mode | prompt | prefill | decode | acceptance | free VRAM |
 |---|---:|---:|---:|---:|---:|
-| 27B BF16 plain | synthetic T=512 | 1647.9 tok/s | **19.20 tok/s** | — | 4.93 / 6.16 GiB |
-| 27B BF16 plain | synthetic T=2048 | 1983.6 tok/s | **19.17 tok/s** | — | 4.93 / 6.16 GiB |
-| 27B BF16 plain | synthetic T=65,536 | 1808.8 tok/s | **17.33 tok/s** | — | 3.03 / 4.26 GiB |
+| 27B BF16 plain | synthetic T=512 | 1780.1 tok/s | **19.57 tok/s** | — | 5.02 / 6.25 GiB |
+| 27B BF16 plain | synthetic T=2048 | 2120.6 tok/s | **19.56 tok/s** | — | 5.02 / 6.25 GiB |
+| 27B BF16 plain | synthetic T=65,536 | 1904.7 tok/s | **17.51 tok/s** | — | 3.12 / 4.35 GiB |
 | 27B Q8 plain | synthetic T=512 | 1050.0 tok/s | 26.9 tok/s | — | 16.48 / 17.71 GiB |
 | 27B Q8 plain | synthetic T=2048 | 1459.6 tok/s | 29.8 tok/s | — | 16.48 / 17.71 GiB |
 | 9B BF16, 1 GPU | synthetic T=128 | 717.2 tok/s | 30.2 tok/s | — | 13.45 GiB |
@@ -268,20 +268,20 @@ These are batch-1 serving numbers, not isolated kernel timings. Prompt
 content and length affect both attention cost and MTP acceptance; the short
 real-chat rows are dominated by fixed per-request cost and are not comparable
 to the pp512/pp2048 rows. The MTP and 35B-A3B rows predate the Gated DeltaNet
-scan rewrite and understate current prefill. The first three rows' prefill
-and free-VRAM columns were re-measured after prefill attention moved to one
-fused oneDNN Graph SDPA kernel per chunk (T=65,536: 1183.0 → 1808.8 tok/s);
-their decode path did not change, so the decode column keeps the comparison
-runs' values. A sealed 98,304-token real ingest now takes 62.5 s instead of
-107.7 s ([VERIFICATION.md](VERIFICATION.md)).
+scan rewrite and understate current prefill. The first three rows are
+re-measured on the current engine: fused SDPA prefill attention, the hoisted
+Gated DeltaNet gates, and the fused XMX decode attention (64K decode 17.51
+tok/s against 16.96 for the previous ESIMD kernels in the same session). A
+sealed 98,304-token real ingest takes 62.5 s instead of 107.7 s
+([VERIFICATION.md](VERIFICATION.md)).
 
 [docs/comparison.md](docs/comparison.md) is the head-to-head against the two
 other B70 Qwen engines on this box and against llama.cpp's SYCL backend, all
 on identical token streams. Short version for 27B on two cards: this engine is
 ahead of llama.cpp in every prefill/decode quadrant — 1.44–1.72x on BF16
 prefill, 2.3x on Q8 prefill, and 1.7–2.2x on decode. The dense BF16 port now
-also leads `irun` at every tested model/depth point: 27B reaches **19.20 vs
-19.1 tok/s at 512**, **19.17 vs 18.9 at 2K**, and **17.33 vs 15.70 at 64K**.
+also leads `irun` at every tested model/depth point: 27B reaches **19.57 vs
+19.1 tok/s at 512**, **19.56 vs 18.9 at 2K**, and **17.51 vs 15.70 at 64K**.
 The full 0.8B/2B/9B/27B matrix is in
 [docs/comparison.md](docs/comparison.md). Optional `--llama-pp`/`--llama-tg`
 values print ratios without discovering another runtime; the CPU baseline is in

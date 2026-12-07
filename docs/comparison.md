@@ -97,6 +97,10 @@ Two changes account for the result:
   oneDNN matmuls, while GDN beta/alpha use two oneDNN matmuls. H=1024/2048
   retain the hand split-GEMV because it is 1–2% faster there.
 
+Decode attention has since moved to a fused XMX kernel (docs/gpu.md).
+Re-measured on 27B with `tools/bench.sh`, it decodes at 19.57 / 19.56 /
+17.51 tok/s at 512 / 2,048 / 65,536. The 0.8B–9B rows have not been re-run.
+
 ## Qwen3.6-27B, 2 GPUs, batch 1
 
 Prefill (prompt tok/s):
@@ -154,16 +158,22 @@ tokens on both engines:
 | `irun` | 15.70 | 63.69 ms/token | 1.000x |
 | this repo, previous grouped-GQA kernel | 13.77 | 72.62 ms/token | 0.877x |
 | this repo, first GQA6 default | 16.54 | 60.46 ms/token | 1.053x |
-| this repo, current default | **17.33** | **57.70 ms/token** | **1.104x** |
+| this repo, ESIMD default | 17.33 | 57.70 ms/token | 1.104x |
+| this repo, fused XMX decode attention (current default) | **17.51** | **57.11 ms/token** | **1.115x** |
 
-The previous kernel was 12.3% behind `irun`; the current default is 10.4%
-ahead and improves this engine's original result by 25.9%.
+The previous kernel was 12.3% behind `irun`. The ESIMD default moved this
+engine 10.4% ahead and improved its original result by 25.9%. The fused XMX
+decode attention (docs/gpu.md) is the current default; in a same-session run
+the ESIMD kernels measured 16.96 tok/s. The XMX kernel's gain grows with
+depth: +11% at 188K.
 
 The attention path supports the dense Qwen per-card `G=4` and `G=6`,
 `H=256` geometries. All query heads in a KV group share one K/V pass,
 softmax uses deterministic tile-local partials, and V uses ESIMD 16x16
 two-dimensional BF16 loads. Other shapes fall back to the grouped-GQA
-kernel; `ORACLE_GPU_NO_QWEN_ESIMD=1` forces that fallback.
+kernel; `ORACLE_GPU_NO_QWEN_ESIMD=1` forces that fallback. The fused XMX
+kernel now serves the same shapes; `ORACLE_QWEN_XMX=0` selects the ESIMD
+kernels described here.
 
 The correctness and production gates passed:
 

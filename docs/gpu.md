@@ -116,35 +116,60 @@ as before.
 Speculative verify blocks and MTP commits do not use this tier: each row is an
 ordinary decode query, computed with the `T == 1` decode kernel's exact
 arithmetic, which is what keeps greedy MTP bitwise equal to plain decoding.
-On the exact Qwen GQA4/GQA6 tier, `attention_rows` runs up to eight such rows
-per launch (`qwen_gqa_scores_rows` / `qwen_gqa_pv_rows`): every work-group
-walks its K or V tile once per row in turn, so the tile is read from DRAM
-once for the block instead of once per row. A launch never mixes PV chunk
-sizes (GQA4 changes chunk at 32K and 64K keys); rows outside the tier, and
-`ORACLE_GPU_ATTN_ROWS=1`, take the single-row dispatch. Prewarm reserves the
-tier's partials exactly at their bound, which for GQA4 sits just below a chunk
-switch (32K or 64K keys) rather than at `max_seq`, where prewarm's own decode
-runs: before this, a sealed plain 9B at `--max-seq 65536` aborted on its first
-decode near 32K tokens. With MTP the reservation covers eight rows'
-probabilities and partials (~60 MiB per card at 155,648 on 27B).
 
-At 91.5K keys on one 27B card (12 query heads, 2 KV heads), the kernels'
-scores + PV phases for a block of rows (`tools/attn_rows_bench.cpp`):
+### Decode attention: fused XMX kernel
 
-| rows | per-row loop | batched | per row, batched |
-|---:|---:|---:|---:|
-| 2 | 1.00 ms | 0.83 ms | 0.41 ms |
-| 5 | 2.51 ms | 1.81 ms | 0.36 ms |
-| 8 | 4.00 ms | 2.76 ms | 0.35 ms |
+Decode attention on the dense Qwen per-card shapes (GQA4 and GQA6, `H=256`,
+linear BF16 cache) runs on one fused kernel, `esimd::qwen_xmx_attn`, for
+`T == 1` and for verify rows alike. A work-group of eight threads takes one
+KV head, one split of keys and up to 32 query rows (the block's rows times
+the G query heads of that KV head). For each 128-key tile it:
 
-Reading K or V once is now the small part: at eight rows each phase costs
-~0.17 ms per row against a ~0.15 ms DRAM floor for the whole block. What
-remains is per-row instruction and L2 traffic in the exact kernels (the score
-phase's per-key horizontal reductions, the PV phase re-reading probabilities
-once per 16-wide slice of the head dimension). Closing that gap needs a
-decode-attention formulation whose per-row arithmetic is cheap to repeat --
-XMX (DPAS) score and PV products shared by `T == 1` and the verify rows, so
-MTP stays bitwise.
+1. computes Q·Kᵀ on DPAS, loading K with transposed 2-D block loads, which
+   already produce the VNNI operand layout;
+2. updates a per-row online softmax, with each row owned by one thread and
+   reduced in a fixed order;
+3. computes P·V on DPAS, with each f32 probability split into three bf16
+   terms so the products keep f32 precision.
+
+Splits are 512 keys below 32K, 1024 below 64K and 2048 beyond. The existing
+stable-softmax combine merges them.
+
+A verify block's rows are just more rows of the DPAS operand, and no part of
+a row's arithmetic depends on the rows beside it. Each row is therefore
+bitwise its own `T == 1` result, which is what keeps greedy MTP equal to
+plain decoding.
+- **Batching.** `attention_rows` launches up to eight rows at once and never
+  mixes split sizes in one launch.
+- **Rows outside the tier** take the single-row dispatch.
+- **Controls.** `ORACLE_GPU_ATTN_ROWS=1` forces the per-row loop.
+  `ORACLE_QWEN_XMX=0` restores the previous two-phase ESIMD score/PV kernels,
+  including their multi-row forms.
+
+Prewarm reserves only the partials, sized exactly to their bound. Because
+the split grows with depth, the bound falls just below a split change rather
+than at `max_seq`, where prewarm's own decode runs. Before this, a sealed
+plain 9B at `--max-seq 65536` aborted on its first decode near 32K tokens.
+
+Attention kernels on one 27B card (12 query heads, 2 KV heads), measured with
+`tools/attn_rows_bench.cpp`:
+
+| keys | rows | ESIMD, per-row loop | ESIMD, batched | XMX |
+|---:|---:|---:|---:|---:|
+| 91.5K | 1 | 0.498 ms | — | **0.322 ms** |
+| 91.5K | 5 | 2.475 ms | 1.788 ms | **0.408 ms** |
+| 91.5K | 8 | 3.975 ms | 2.732 ms | **0.520 ms** |
+| 147K | 1 | 0.792 ms | — | **0.516 ms** |
+| 147K | 5 | 3.978 ms | 2.863 ms | **0.657 ms** |
+| 147K | 8 | 6.413 ms | 4.406 ms | **0.852 ms** |
+
+Reading K and V once at 608 GB/s takes 0.308 ms at 91.5K and 0.496 ms at
+147K, so `T == 1` runs at 95% of the DRAM floor. The ESIMD kernels repeat
+their per-key reductions and probability re-reads for every row; the DPAS
+form makes extra rows nearly free.
+
+Against a direct f64 attention, the output error is at most 3.8e-7 (gate
+2e-5). That is equal to or below the ESIMD kernels' error on the same inputs.
 
 ### Gated DeltaNet scan
 
@@ -276,6 +301,7 @@ vision patches and can be changed with `ORACLE_MAX_VISION_PATCHES`.
 | `ORACLE_GPU_NO_DNNL=1` | diagnostic oneDNN A/B |
 | `ORACLE_GPU_NO_SDPA=1` | diagnostic: prefill attention on the GEMM tier instead of fused SDPA |
 | `ORACLE_GPU_ATTN_ROWS=1..8` | rows per batched verify-attention launch (default 8); `1` is the per-row A/B control |
+| `ORACLE_QWEN_XMX=0` | diagnostic: Qwen decode attention on the previous two-phase ESIMD kernels instead of the fused XMX kernel |
 | `ORACLE_GPU_ALLREDUCE=scatter\|bf16` | experimental cross-card exchanges (see docs/remaining-work.md); default `full` |
 | `ORACLE_GPU_MMVQ=0|1` | diagnostic Q8 decode variant pin |
 

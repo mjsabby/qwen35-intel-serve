@@ -279,22 +279,37 @@
 
 ### Phase 7 — Advanced & Out-of-the-Box Breakthroughs *(Pushing Past Dual-5090 Plain BF16)*
 
-- [~] **7.1 Multi-query ESIMD decode-attention kernel (`T=2..17` queries sharing 1 K/V pass)**
+- [x] **7.1 Multi-query ESIMD decode-attention kernel (`T=2..17` queries sharing 1 K/V pass)**
   - **Target:** `src/gpu/esimd_attn.cpp`
   - **Change:** Generalize the exact Qwen GQA4/GQA6 ESIMD decode kernel so all `T` verify rows (and `mtp_commit_rows`) share **one** K/V scan per KV head instead of looping per row.
   - **Expected:** Cuts 97K verify `T=5..9` from **`101.8–142.7 ms → ~65–70 ms`** and MTP commit `8.9 → ~2.5 ms` → **54–68 tok/s speculative decode even at 98K context!**
-  - **Result:** 🟡 **Landed, bitwise; ~⅓ of the expected kernel gain.** `Backend::attention_rows` batches up to 8 decode rows per launch through new `qwen_gqa_scores_rows` / `qwen_gqa_pv_rows` kernels plus a per-(row, head) combine. Each work-group runs the single-row kernels' exact per-row arithmetic for every row in turn, so each K/V tile comes from DRAM once per block. Launches never mix PV chunk sizes (GQA4 switches at 32K/64K keys); `ORACLE_GPU_ATTN_ROWS=1` is the per-row A/B control.
+  - **Result:** ✅ **Target reached with 7.1b; this step alone got ~⅓ of the gain.** `Backend::attention_rows` batches up to 8 decode rows per launch through new `qwen_gqa_scores_rows` / `qwen_gqa_pv_rows` kernels plus a per-(row, head) combine. These remain the `ORACLE_QWEN_XMX=0` fallback. Each work-group runs the single-row kernels' exact per-row arithmetic for every row in turn, so each K/V tile comes from DRAM once per block. Launches never mix split sizes; `ORACLE_GPU_ATTN_ROWS=1` is the per-row A/B control.
     - **Gates (all bitwise):** `qwen-esimd-test` 8/8 multi-row cases with 0 differing floats (GQA4/6, 1–9 rows, all chunk/lane templates). `spec_exact`: 27B and 9B shallow (4 prompts × k=4,8 × 3 entry points, 144/144); 9B on a 32,742-token prompt crossing the 32,768 chunk switch (k=4,6,8); 27B at 91,557 and 147,360 tokens (k=4,6,8). Live API `--mtp` 65/65.
     - **27B speculative decode, same build, per-row → batched:** at 91,557 tokens k=4 **34.0 → 39.1**, k=6 **33.1 → 39.6**, k=8 **32.9 → 39.1 tok/s** (+15–19%; plain 16.1). At 147,360 tokens (sealed 155,648) k=4 **25.6 → 30.8** (+20%), k=6 **33.5 tok/s** (plain 14.7).
     - **Memory:** the 8-row scratch is reserved exactly at prewarm, only with MTP: 0.68 → 0.62 GiB free per card at 155,648. The planner now counts it per token, and the MTP plan stays **155,648**.
     - **Seal fix (pre-existing, found in review):** plain GQA4 engines (0.8B/2B/9B) need the most decode partials just below the 32K/64K PV-chunk switches, not at `max_seq`. A sealed plain 9B at `--max-seq 65536` aborted at its first decode after a 32,000-token prompt. Prewarm now reserves the tier's bound: 9B decodes at 32K and 65K without aborting, and plain 27B is unchanged (pp2048 2,110, decode 19.2 tok/s, 0.57/0.57 GiB at 188,416).
     - **Kernel microbench** (`tools/attn_rows_bench.cpp`, 27B card, 91.5K keys): 8 rows **4.00 → 2.76 ms** (1.45×); 5 rows 2.51 → 1.81 ms. **Finding:** K/V traffic is no longer the limit. Each phase still costs ~0.17 ms *per row* (scores: per-key horizontal reductions; PV: probabilities re-read once per 16-dim slice) against a ~0.15 ms DRAM floor for the whole block. The plan's 65–70 ms verify needs **7.1b**.
 
-- [ ] **7.1b XMX (DPAS) exact decode attention shared by `T=1` and verify rows**
+- [x] **7.1b XMX (DPAS) exact decode attention shared by `T=1` and verify rows**
   - **Target:** `src/gpu/esimd_attn.cpp`, `src/gpu/sycl_backend.cpp`
   - **Change:** Q·Kᵀ and P·V as DPAS tiles. Query rows (G=6 padded to 8 for T=1; R·G for verify) form the M dimension, so each row's accumulation order is independent of how many rows share the launch. That keeps MTP bitwise while T=1 changes once; re-qualify it against the f64 component oracle. K loads transposed into VNNI B tiles. P·V uses bf16 hi+lo probability splits if bf16-rounded probabilities miss the oracle band.
   - **Expected:** verify attention near the K/V DRAM floor (~0.3–0.5 ms per layer and card at 91.5K for 8 rows, vs 2.76 ms) → **~50–57 tok/s at 91.5K** (k=4–8), and plain decode at depth +4–7% (attention 0.50 → ~0.33 ms per layer at 91.5K).
-  - **Result:** _TBD_
+  - **Result:** ✅ **Landed as the default Qwen decode attention (T=1 and verify), MTP bitwise, deep speculative decode +30–43%.**
+    - **Kernel.** `esimd::qwen_xmx_attn`: one fused kernel per (KV head, key split, ≤32 query rows) with eight threads. Per 128-key tile it does Q·Kᵀ on DPAS (transposed 2-D K loads give the VNNI operand), a per-row online softmax (one thread per row, fixed reductions), and P·V on DPAS. Each f32 probability enters P·V as **three** bf16 terms; two terms were 4–10× the ESIMD tier's error on near-uniform attention.
+    - **Schedule and fallback.** Splits are 512/1024/2048 keys below 32K/64K/beyond (swept 2K–188K, both geometries). Partials use the existing combine. Above 32 query rows the block runs as row groups, adjacent in the launch so the groups share K/V through L2. `ORACLE_QWEN_XMX=0` restores the ESIMD kernels.
+    - **Kernel bench** (27B card, `tools/attn_rows_bench.cpp`), ESIMD → XMX:
+      - 91.5K: T=1 **0.498 → 0.322 ms** (95% of the 0.308 ms DRAM floor), 5 rows **1.79 → 0.41 ms**, 8 rows **2.73 → 0.52 ms**.
+      - 147K: T=1 **0.792 → 0.516 ms**, 8 rows **4.41 → 0.85 ms**.
+    - **Accuracy.** Against the f64 component oracle the output error is 1.0e-8 to 3.8e-7 (gate 2e-5), on par with or below the ESIMD kernels on the same inputs (1.1e-8 to 7.7e-7). Rows vs T=1 are bitwise in 6/6 cases.
+    - **Model-level gates.** `spec_exact` passes bitwise:
+      - 27B and 9B shallow;
+      - 9B across the 32K split change;
+      - 27B at 91,557 and 147,360 tokens.
+
+      A sealed 188K real ingest recovers 4/4 needles, with free VRAM unchanged.
+    - **27B speculative decode, same session** (ESIMD batched → XMX, 91,557 tokens): k=4 **38.7 → 50.2**, k=6 **39.5 → 56.4**, k=8 **39.1 → 55.9 tok/s**. Plain decode 16.0 → 16.8. k=8 is the equal-acceptance comparison (0.57 both), +43%. The XMX run's greedy text differs once, and it accepts more at k=4/6 (0.78/0.67 vs 0.74/0.62). At 147,360 tokens (sealed 155,648), batched ESIMD → XMX: k=4 **30.8 → 49.4**, k=6 **33.5 → 54.0**, k=8 **29.1 → 50.8 tok/s**; plain **14.7 → 16.1**; free VRAM after prewarm 0.62 → 0.67 GiB per card. MTP is now **3.4× plain decode at a 147K context**.
+    - **Plain decode at depth** (sealed 188,416, same session, ESIMD → XMX): 8K 18.77 → **19.20**, 64K 17.37 → **17.62**, 98K 16.30 → **17.38**, 131K 15.62 → **16.92**, 188K 14.43 → **16.01 tok/s** (+11%).
+    - **Memory.** Only partials are reserved (no per-row probabilities), so free VRAM is +0.04 GiB per card at 98K MTP. The planner's MTP term shrinks accordingly; the 27B MTP plan stays 155,648.
 
 - [ ] **7.2 Frequency-ranked, context-augmented shortlist draft LM head (`~32K` rows)**
   - **Target:** `src/gpu/gpu_model.cpp`, `serve/spec.py`
@@ -359,7 +374,7 @@ Update **Actual** as phases are checked off:
 |---|---:|---:|---:|---:|
 | **Prefill `T=2048`** | `1,926 tok/s` (`1.06 s`) | **`3,800–4,400 tok/s`** | **`5,500–7,000 tok/s`** (INT8 XMX) | `2,123 tok/s` (Ph 2 SDPA + Ph 4.1 gate hoist, bitwise; `T=65,536`: `1,183 → 1,809 tok/s` Ph 2). Opt-in exchanges: `2,137` scatter (bitwise; under investigation) / `2,241` bf16 (quality trade) — measured before Ph 4.1 |
 | **Prefill `98K` real ingest** | `932 tok/s` (`105 s`) | **`2,500–2,900 tok/s`** (`34–39 s`) | **`3,500+ tok/s`** (`<28 s`) | **`1,573 tok/s` (`62.5 s`), sealed, 4/4 needles (Ph 2; same-session baseline `913 tok/s`, `107.7 s`)** |
-| **Plain `T=1` decode (`512`/`2K`)** | `19.2 tok/s` (`52.1 ms`) | **`20.0–20.6 tok/s`** | **`~24 tok/s`** (`BF12`) | _pending_ |
+| **Plain `T=1` decode (`512`/`2K`)** | `19.2 tok/s` (`52.1 ms`) | **`20.0–20.6 tok/s`** | **`~24 tok/s`** (`BF12`) | `19.57 / 19.56 tok/s` (7.1b XMX decode attention); at depth `17.51` @ 64K, `17.38` @ 98K, `16.01` @ 188K (ESIMD: `16.96` / `16.30` / `14.43`) |
 | **Speculative decode (code/edit, shallow)** | `33–40 tok/s` (divergent) | **`55–71 tok/s` (bit-exact)** | **`80–100+ tok/s`** (shortlist+tree) | **`55.5` code / `55.3` reasoning / `68.1` edit / `35.2` prose, bit-exact (k=6, Ph 1)** |
-| **Speculative decode (`98K` context)** | `24.1 tok/s` (synth) | **`35–40 tok/s`** (Ph 1) | **`55–68 tok/s`** (7.1+7.2) | **`39.6 tok/s` @ 91.5K real prompt (k=6; `39.1` k=4), bit-exact (Ph 1 + 7.1 batched verify); `33.5 tok/s` @ 147K sealed 155,648** |
+| **Speculative decode (`98K` context)** | `24.1 tok/s` (synth) | **`35–40 tok/s`** (Ph 1) | **`55–68 tok/s`** (7.1+7.2) | **`56.4 tok/s` @ 91.5K real prompt (k=6; `50.2` k=4, `55.9` k=8), bit-exact (Ph 1 + 7.1b XMX decode attention); `54.0 tok/s` @ 147K sealed 155,648 (3.4× plain)** |
 | **Max Context (2× 32 GiB, sealed)** | `98K` auto (`147K` max) | **`188K–210K` pure BF16** | **`262,144`** (FP8 KV or `BF12`) | **auto `188,416` text-only / `147,456` with vision / `155,648` MTP — all pure BF16, sealed real-ingest validated (Ph 2.2 + 5.1 + 5.2)** |
