@@ -435,6 +435,9 @@ loads. GQA4 uses 512/1024/2048-key PV chunks as depth grows; GQA6 keeps 1024.
 `ORACLE_GPU_NO_QWEN_ESIMD=1` is the fallback control. The direct
 `qwen-esimd-test` f64 gate covers GQA4/GQA6 at the 97-key activation
 boundary and every production PV template with maximum output error 5.33e-8.
+These shapes now run on the fused XMX kernel (docs/gpu.md), which reaches
+19.57 / 19.56 / 17.51 tok/s at 512 / 2K / 64K and 16.01 at 188K;
+`ORACLE_QWEN_XMX=0` restores the ESIMD kernels.
 
 The remaining shallow win came from matching oneDNN to the projection shape.
 At H=4096/5120, Q|gate and MLP gate|up issue as contiguous oneDNN matmuls,
@@ -552,18 +555,30 @@ the other three prompts reproduce their rows within 3%, and every token is
 still bitwise equal to plain greedy.
 
 Deep contexts (27B BF16, code prompt, 96 tokens, every token bitwise equal to
-plain greedy; same build, `ORACLE_GPU_ATTN_ROWS=1` is the per-row loop):
+plain greedy). The verify-attention paths are the per-row loop
+(`ORACLE_GPU_ATTN_ROWS=1`), the batched two-phase ESIMD kernels
+(`ORACLE_QWEN_XMX=0`), and the fused XMX kernel, which is the default. At
+91.5K the batched-ESIMD and XMX rows are back-to-back runs of one build; the
+other rows come from the 7.1 and Phase 5 runs on the same machine.
 
-| context | plain T=1 | per-row verify k=4 / 6 / 8 | batched verify k=4 / 6 / 8 |
-|---|---:|---:|---:|
-| 91,557 tokens (98,304 allocated) | 16.1 | 34.0 / 33.1 / 32.9 | 39.1 / 39.6 / 39.1 |
-| 147,360 tokens (155,648, sealed) | 14.7 | 25.6 (k=4, Phase 5) | 30.8 / 33.5 / 29.1 |
+| context | verify attention | plain T=1 | k=4 | k=6 | k=8 |
+|---|---|---:|---:|---:|---:|
+| 91,557 tokens (98,304 allocated) | ESIMD, per-row loop | 16.1 | 34.0 | 33.1 | 32.9 |
+| | ESIMD, batched | 16.0 | 38.7 | 39.5 | 39.1 |
+| | **XMX** | **16.8** | **50.2** | **56.4** | **55.9** |
+| 147,360 tokens (155,648, sealed) | ESIMD, per-row loop (Phase 5) | 14.7 | 25.6 | | |
+| | ESIMD, batched | 14.7 | 30.8 | 33.5 | 29.1 |
+| | **XMX** | **16.1** | **49.4** | **54.0** | **50.8** |
 
-Acceptance at 91.5K is 0.74 / 0.62 / 0.57. The batched kernels read each K/V
-tile once per block, but still repeat the exact per-row instruction stream
-(score reductions, probability re-reads), so eight rows cost 2.76 ms per layer
-and card at 91.5K against 4.00 ms for the loop and a ~0.3 ms DRAM floor; see
-docs/gpu.md.
+At 91.5K the ESIMD runs accept 0.74 / 0.62 / 0.57 of the drafts at k=4/6/8.
+The XMX run's plain greedy continuation differs, because T=1 numerics changed
+once, and it accepts 0.78 / 0.67 / 0.57. The equal-acceptance comparison is
+k=8: 39.1 → 55.9 tok/s (+43%).
+
+The batched ESIMD kernels read each K/V tile once per block but repeat the
+exact per-row instruction stream. The XMX kernel makes extra rows nearly
+free: eight rows cost 0.52 ms per layer and card at 91.5K, against 2.73 ms
+batched, 3.98 ms in the loop, and a 0.31 ms DRAM floor (docs/gpu.md).
 
 Policy:
 
@@ -573,18 +588,19 @@ Policy:
 
 ### Depth-sensitive attention
 
-`tools/longctx.sh --decode-at` measures this now. The Qwen-specific decode
-path has moved the production result to 17.33 tok/s at 64K; the earlier
-98K final-policy real-ingest gate reaches 18.74/18.22/17.36/16.43 tok/s at
-8K/32K/64K/98K, with 4/4 retrieval and no post-seal allocation. Exact GQA4
-and GQA6 and the final projection policy are complete. Prefill attention at
-depth is the fused SDPA tier (98K ingest 107.7 → 62.5 s). Verify blocks at
-depth share one K/V pass across their rows (+15–20% speculative decode at
-91.5K–147K), but each row still costs about one exact decode pass of
-instructions; XMX score/PV products shared by T == 1 and the verify rows are
-the open lever there. The next work is to measure the
-configurations that reach 262K. Do not weaken deterministic behavior or allow
-post-seal growth.
+`tools/longctx.sh --decode-at` measures this now. Decode attention on the
+Qwen shapes is the fused XMX kernel (docs/gpu.md). On a sealed 188,416
+text-only ingest it decodes at 19.20 / 18.48 / 17.62 / 17.38 / 16.92 /
+16.01 tok/s at 8K / 32K / 64K / 98K / 131K / 188K. The two-phase ESIMD
+kernels measure 18.77 / 18.07 / 17.37 / 16.30 / 15.62 / 14.43 in the same
+session. Retrieval is 4/4 and there is no post-seal allocation.
+
+Prefill attention at depth is the fused SDPA tier (98K ingest 107.7 → 62.5 s).
+Verify blocks share the decode kernel and run as extra DPAS rows, so deep
+speculative decode no longer pays per-row attention.
+
+The next work is to measure the configurations that reach 262K. Do not weaken
+deterministic behavior or allow post-seal growth.
 
 ## Priority 1: feature extensions
 
