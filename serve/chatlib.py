@@ -4,6 +4,7 @@ transformers deployment by construction."""
 from __future__ import annotations
 
 import json
+import math
 import os
 import struct
 from pathlib import Path
@@ -95,6 +96,9 @@ _B70_PLANNING_BYTES = int(30.0 * 1024 ** 3)
 _B70_DEVICE_BYTES = int(31.89 * 1024 ** 3)
 _PLAN_RESERVE_BYTES = int(0.5 * 1024 ** 3)
 _BF16_QUANTUM = 8192
+# Decode rows one batched verify-attention launch carries (SyclBackend
+# attn_rows_cap_): its probability and partial scratch scales with context.
+_VERIFY_ROWS = 8
 
 
 def _weight_bytes(d: Path) -> int:
@@ -194,7 +198,8 @@ def _plan_bf16(d: Path, t: dict, slope: int, chunk: int, spec: bool,
     text/2 + chunk scratch + 0.15 GiB; vision adds its weights + 0.38 GiB of
     4096-patch scratch on device 0; MTP adds its weights/2 + 0.22 GiB
     (snapshots, verify capture, logits rows). Per token: the KV slope plus the
-    f32 RoPE table row and the decode score scratch."""
+    f32 RoPE table row and the decode score scratch; MTP adds the batched
+    verify rows' f32 probabilities, 1024-key PV partials and tile maxima."""
     G = 1024 ** 3
     gpus = max(1, gpus)
     groups = _weight_groups(d)
@@ -212,6 +217,10 @@ def _plan_bf16(d: Path, t: dict, slope: int, chunk: int, spec: bool,
                               t.get("partial_rotary_factor", 1.0))))
     heads = int(t.get("num_attention_heads", 0)) // gpus
     per_token = slope + rotary * 4 + heads * 8
+    if spec:
+        hd = int(t.get("head_dim", 0))
+        per_token += math.ceil(heads * _VERIFY_ROWS *
+                               (4 + 4 * (hd + 2) / 1024 + 4 / 64))
     available = _B70_DEVICE_BYTES - _PLAN_RESERVE_BYTES - int(max(static, card0))
     planned = (max(0, available) // per_token // _BF16_QUANTUM) * _BF16_QUANTUM
     return max(_MAX_SEQ_FLOOR, int(planned))

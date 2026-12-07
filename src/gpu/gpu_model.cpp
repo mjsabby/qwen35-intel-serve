@@ -1870,26 +1870,20 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
     last_rows_ = T;
 }
 
-// Attention of a short query block, one row at a time through the T == 1
-// decode kernel. Every row's key/value is already in the cache, so row t is an
-// ordinary decode query against S0 + t + 1 keys: bitwise what sequential
-// decode computes, which the T > 1 tiers (GEMM/flash) are not -- and faster
-// than them at depth, where they re-read K/V once per query head.
+// Attention of a short query block as decode rows. Every row's key/value is
+// already in the cache, so row t is an ordinary decode query against
+// S0 + t + 1 keys: bitwise what sequential decode computes, which the T > 1
+// tiers (GEMM/flash) are not -- and faster than them at depth, where they
+// re-read K/V once per query head. The backend batches the rows into shared
+// K/V passes where its decode tier allows.
 void GpuModel::attention_decode_rows(int dev, const Buf &q, const Buf &k_cache,
                                      const Buf &v_cache, const Buf &out,
                                      int64_t T, int64_t S0)
 {
-    const int64_t D = cfg_.head_dim;
-    const int64_t Nl = cfg_.num_heads / g_;
-    const int64_t Kl = cfg_.num_kv_heads / g_;
-    const int64_t row_bytes = Nl * D * kB16;
-    for (int64_t t = 0; t < T; ++t)
-    {
-        be_.attention(dev, view(q, t * row_bytes), k_cache, v_cache,
-                      view(out, t * row_bytes), 1, S0 + t, S0 + t + 1,
-                      static_cast<int>(Nl), static_cast<int>(Kl),
-                      static_cast<int>(D), 0, 0);
-    }
+    be_.attention_rows(dev, q, k_cache, v_cache, out, T, S0,
+                       static_cast<int>(cfg_.num_heads / g_),
+                       static_cast<int>(cfg_.num_kv_heads / g_),
+                       static_cast<int>(cfg_.head_dim));
 }
 
 void GpuModel::mtp_prefill_chunk(const int32_t *ids, int64_t T,
@@ -2841,12 +2835,13 @@ void GpuModel::prewarm_scratch()
     // reallocates. That is a real serving shape -- a short prefill against a
     // deep cache is what prefix reuse produces on every follow-up turn of a
     // long conversation -- and it aborted a sealed 96K ingest before this
-    // reservation existed. The backend owns the per-tier sizing.
+    // reservation existed. The backend owns the per-tier sizing. Verify and
+    // MTP commit blocks (at most logits_rows_ rows) run as decode rows.
     for (int d = 0; d < g_; ++d)
     {
         be_.reserve_attn_scratch(d, chunk_, cfg_.num_heads / g_,
                                  cfg_.num_kv_heads / g_, cfg_.head_dim,
-                                 max_seq_);
+                                 max_seq_, mtp_enabled_ ? logits_rows_ : 1);
     }
 
     reset_cache();

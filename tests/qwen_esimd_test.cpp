@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -241,6 +242,147 @@ bool run_case(sycl::queue &q, int G, int64_t M, int pv_chunk)
     return ok;
 }
 
+// The multi-row kernels must reproduce the single-row kernels bit for bit at
+// every row's own length M0 + r: probabilities, tile maxima and partials.
+bool run_rows_case(sycl::queue &q, int G, int64_t M0, int rows, int pv_chunk,
+                   int lanes)
+{
+    constexpr int H = 256;
+    constexpr int kh = 2;
+    constexpr int tile_keys = 64;
+    constexpr int stride = H + 2;
+    const int n = kh * G;
+    const int64_t m_max = M0 + rows - 1;
+    const int64_t kt_max = (m_max + tile_keys - 1) / tile_keys;
+    const int ns_max = static_cast<int>((m_max + pv_chunk - 1) / pv_chunk);
+
+    std::vector<bf16> hq(static_cast<size_t>(rows) * n * H);
+    std::vector<bf16> hk(static_cast<size_t>(m_max) * kh * H);
+    std::vector<bf16> hv(static_cast<size_t>(m_max) * kh * H);
+    uint32_t rng = 0x85ebca6bu ^ static_cast<uint32_t>(G * 7919 + M0 * 31 + rows);
+    for (bf16 &x : hq)
+    {
+        x = bf16(random_signed(rng) * 0.0625f);
+    }
+    for (bf16 &x : hk)
+    {
+        x = bf16(random_signed(rng));
+    }
+    for (bf16 &x : hv)
+    {
+        x = bf16(random_signed(rng));
+    }
+    bf16 *dq = device_alloc<bf16>(q, hq.size());
+    bf16 *dk = device_alloc<bf16>(q, hk.size());
+    bf16 *dv = device_alloc<bf16>(q, hv.size());
+    q.memcpy(dq, hq.data(), hq.size() * sizeof(bf16));
+    q.memcpy(dk, hk.data(), hk.size() * sizeof(bf16));
+    q.memcpy(dv, hv.data(), hv.size() * sizeof(bf16));
+
+    const size_t probs_n = static_cast<size_t>(rows) * n * m_max;
+    const size_t tm_n = static_cast<size_t>(rows) * n * kt_max;
+    const size_t part_n = static_cast<size_t>(rows) * n * ns_max * stride;
+    float *rp = device_alloc<float>(q, probs_n);
+    float *rt = device_alloc<float>(q, tm_n);
+    float *rpart = device_alloc<float>(q, part_n);
+    oracle::gpu::esimd::QwenGqaRowsParams p{};
+    p.q = dq;
+    p.K = dk;
+    p.V = dv;
+    p.probs = rp;
+    p.tile_max = rt;
+    p.partials = rpart;
+    p.M0 = M0;
+    p.rows = rows;
+    p.stride = stride;
+    p.G = G;
+    p.kh = kh;
+    p.tiles_per_split = pv_chunk / tile_keys;
+    p.local_lanes = lanes;
+    oracle::gpu::esimd::qwen_gqa_scores_rows(q, p);
+    oracle::gpu::esimd::qwen_gqa_pv_rows(q, p);
+    std::vector<float> got_p(probs_n), got_t(tm_n), got_part(part_n);
+    q.memcpy(got_p.data(), rp, probs_n * sizeof(float));
+    q.memcpy(got_t.data(), rt, tm_n * sizeof(float));
+    q.memcpy(got_part.data(), rpart, part_n * sizeof(float));
+    q.wait_and_throw();
+
+    int64_t mismatches = 0;
+    for (int r = 0; r < rows; ++r)
+    {
+        const int64_t M = M0 + r;
+        const int64_t ktiles = (M + tile_keys - 1) / tile_keys;
+        const int nsplit = static_cast<int>((M + pv_chunk - 1) / pv_chunk);
+        float *sp_probs = device_alloc<float>(q, static_cast<size_t>(n) * M);
+        float *sp_tm = device_alloc<float>(q, static_cast<size_t>(n) * ktiles);
+        float *sp_part = device_alloc<float>(q, static_cast<size_t>(n) * nsplit * stride);
+        oracle::gpu::esimd::QwenGqaScoreParams sp{};
+        sp.q = dq + static_cast<size_t>(r) * n * H;
+        sp.K = dk;
+        sp.probs = sp_probs;
+        sp.tile_max = sp_tm;
+        sp.M = M;
+        sp.G = G;
+        sp.kh = kh;
+        oracle::gpu::esimd::qwen_gqa_scores(q, sp);
+        oracle::gpu::esimd::QwenGqaPVParams vp{};
+        vp.probs = sp_probs;
+        vp.tile_max = sp_tm;
+        vp.V = dv;
+        vp.partials = sp_part;
+        vp.M = M;
+        vp.stride = stride;
+        vp.G = G;
+        vp.kh = kh;
+        vp.nsplit = nsplit;
+        vp.tiles_per_split = pv_chunk / tile_keys;
+        vp.local_lanes = lanes;
+        oracle::gpu::esimd::qwen_gqa_pv(q, vp);
+        std::vector<float> want_p(static_cast<size_t>(n) * M), want_t(static_cast<size_t>(n) * ktiles),
+            want_part(static_cast<size_t>(n) * nsplit * stride);
+        q.memcpy(want_p.data(), sp_probs, want_p.size() * sizeof(float));
+        q.memcpy(want_t.data(), sp_tm, want_t.size() * sizeof(float));
+        q.memcpy(want_part.data(), sp_part, want_part.size() * sizeof(float));
+        q.wait_and_throw();
+        sycl::free(sp_probs, q);
+        sycl::free(sp_tm, q);
+        sycl::free(sp_part, q);
+        auto same = [](float a, float b) { return std::memcmp(&a, &b, sizeof(float)) == 0; };
+        for (int hd = 0; hd < n; ++hd)
+        {
+            for (int64_t key = 0; key < M; ++key)
+            {
+                mismatches += !same(got_p[(static_cast<size_t>(r) * n + hd) * m_max + key],
+                                    want_p[static_cast<size_t>(hd) * M + key]);
+            }
+            for (int64_t t = 0; t < ktiles; ++t)
+            {
+                mismatches += !same(got_t[(static_cast<size_t>(r) * n + hd) * kt_max + t],
+                                    want_t[static_cast<size_t>(hd) * ktiles + t]);
+            }
+            for (int s = 0; s < nsplit; ++s)
+            {
+                for (int e = 0; e < stride; ++e)
+                {
+                    mismatches += !same(
+                        got_part[((static_cast<size_t>(r) * n + hd) * ns_max + s) * stride + e],
+                        want_part[(static_cast<size_t>(hd) * nsplit + s) * stride + e]);
+                }
+            }
+        }
+    }
+    sycl::free(dq, q);
+    sycl::free(dk, q);
+    sycl::free(dv, q);
+    sycl::free(rp, q);
+    sycl::free(rt, q);
+    sycl::free(rpart, q);
+    std::printf("rows G=%d M0=%lld rows=%d chunk=%d lanes=%d: %lld mismatching floats %s\n", G,
+                static_cast<long long>(M0), rows, pv_chunk, lanes, static_cast<long long>(mismatches),
+                mismatches == 0 ? "PASS" : "FAIL");
+    return mismatches == 0;
+}
+
 } // namespace
 
 int main()
@@ -262,6 +404,16 @@ int main()
         ok = run_case(q, 6, 97, 1024) && ok;
         ok = run_case(q, 6, 512, 1024) && ok;
         ok = run_case(q, 6, 2048, 1024) && ok;
+        // Multi-row blocks: rows straddling a 64-key tile edge and a PV split
+        // edge, both GQA shapes, every PV chunk, both lane counts.
+        ok = run_rows_case(q, 4, 97, 1, 512, 2) && ok;
+        ok = run_rows_case(q, 4, 126, 5, 512, 2) && ok;
+        ok = run_rows_case(q, 4, 1021, 8, 512, 4) && ok;
+        ok = run_rows_case(q, 4, 2045, 8, 1024, 2) && ok;
+        ok = run_rows_case(q, 4, 4093, 9, 2048, 4) && ok;
+        ok = run_rows_case(q, 6, 190, 7, 1024, 2) && ok;
+        ok = run_rows_case(q, 6, 2046, 8, 1024, 4) && ok;
+        ok = run_rows_case(q, 6, 33000, 8, 1024, 2) && ok;
         return ok ? 0 : 1;
     }
     catch (const std::exception &e)

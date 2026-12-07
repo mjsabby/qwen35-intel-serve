@@ -97,6 +97,37 @@ struct QwenGqaPVParams
 
 void qwen_gqa_pv(sycl::queue &q, const QwenGqaPVParams &p);
 
+// A block of decode queries sharing one cache: row r is an ordinary decode
+// query against the first M0 + r keys (speculative verify rows, MTP commit
+// rows). Each work-group runs the single-row kernels' exact per-row
+// arithmetic for every row in turn, so a row's probabilities, tile maxima and
+// partials are bitwise the single-row kernels' at M = M0 + r -- only the K/V
+// tile, read once from DRAM, is reused from cache by the following rows.
+// Layouts use the block's widest row as the pitch:
+//   q        [rows][kh*G][256] bf16
+//   probs    [rows][kh*G][M0 + rows - 1] f32
+//   tile_max [rows][kh*G][ceil((M0 + rows - 1) / 64)] f32
+//   partials [rows][kh*G][nsplit of the widest row][stride] f32
+// Every row must use the same PV chunk (tiles_per_split).
+struct QwenGqaRowsParams
+{
+    const void *q;
+    const void *K;          // [M0 + rows - 1, kh, 256] bf16
+    const void *V;          // [M0 + rows - 1, kh, 256] bf16
+    float *probs;
+    float *tile_max;
+    float *partials;
+    int64_t M0;
+    int rows;
+    int64_t stride;
+    int G, kh;
+    int tiles_per_split;
+    int local_lanes;
+};
+
+void qwen_gqa_scores_rows(sycl::queue &q, const QwenGqaRowsParams &p);
+void qwen_gqa_pv_rows(sycl::queue &q, const QwenGqaRowsParams &p);
+
 } // namespace esimd
 } // namespace gpu
 } // namespace oracle
