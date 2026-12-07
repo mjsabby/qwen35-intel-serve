@@ -167,7 +167,7 @@
 
 ### Phase 3 — Dual-B70 Interconnect & Compute-Copy Overlap *(−147 ms to −280 ms on pp2048)*
 
-- [ ] **3.1 Fix `ORACLE_GPU_ALLREDUCE=bf16` selector bug & switch collectives to 4 strictly disjoint USM allocations + dedicated BCS copy queues (ordinal 1)**
+- [~] **3.1 Fix `ORACLE_GPU_ALLREDUCE=bf16` selector bug & switch collectives to 4 strictly disjoint USM allocations + dedicated BCS copy queues (ordinal 1)**
   - **Target:** `src/gpu/sycl_backend.cpp:4846-4993`
   - **Change:**
     - Wire `bf16` selector at `:4923-4933`.
@@ -176,7 +176,12 @@
     - Keep stock low-latency path for `T=1` decode (`9.9 µs` warm); route prefill `T>1` through BCS.
   - **Expected:** Deadlock-free **exact F32 reduce-scatter + BF16 all-gather** (`1,051 → 987 ms`, bitwise stock) AND **BF16 partial exchange** (`1,051 → 927–939 ms`, 64/64 argmax match).
   - **Gate:** Stress test ≥50 consecutive 27B pp2048 iterations + `tools/longctx.sh` with zero hangs/resets; f64 oracle check on BF16 mode.
-  - **Result:** _TBD_
+  - **Result:** 🟡 **Partly validated; both modes stay opt-in (default unchanged).**
+    - **Root cause of the deterministic scatter hang found and fixed:** the all-gather pulled each card's reduced half straight out of the peer's *output* buffer while that card's own gather copy wrote the other half of the same buffer — one allocation read by one card and written by the other at once. It hung every 27B pp2048 and 0.8B at `--chunk 5120` (GuC job timeout → GT reset). The reduced half now goes to a separate send region of `comm_`; both repros pass and the result is **bitwise identical** to the full-width exchange (0.8B W=2 all-position logits).
+    - The old standalone reproducer (`tools/repro_scatter_stall.cpp`, lazy command-list flush) **no longer stalls at all** on the current V2 adapter — it was never the engine's trigger.
+    - **Measured 27B:** scatter pp512/pp2048 **1,648 → 1,741 / 1,984 → 2,137 tok/s (+5.6% / +7.7%)**; it is opt-in because one 27B run in size-selected mode (scatter ≥ 1 MiB, full-width decode) still hit a **GT reset** whose first timed-out job was the kernel driver's own (`guc_id=0`, "not started") — unexplained, not reproducible on 0.8B (6000-token scatter prefill + 400 decodes).
+    - **`bf16` wired** (send buffer separate from receive, same fix): pp512/pp2048 **1,817 / 2,241 tok/s (+10.3% / +13.0%)**, hang-free in its runs, but against the f64 oracle (0.8B W=2) max \|d\| **0.503 vs 0.343** and mean +3.9% → opt-in only (BF16 quality is the contract).
+    - **Not done:** dedicated BCS copy queues; the ≥50-iteration stress gate (stopped after the reset). Next lead: rerun with copy offload disabled (`UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD=1`) to test whether the driver's copy-engine jobs are what starve.
 
 - [ ] **3.2 Implement 2-Tile / 2-Microbatch Async TP Overlap (BCS P2P copy concurrent with CCS XMX GEMM)**
   - **Target:** `src/gpu/gpu_model.cpp:1665-1667,1741-1749,1808-1812`, `src/gpu/sycl_backend.cpp`
@@ -189,12 +194,12 @@
 
 ### Phase 4 — Chunked Matrix-Form (WY) Gated DeltaNet Prefill *(3.2×–7× GDN Prefill: 276 ms → 35–85 ms)*
 
-- [ ] **4.1 Quick win on sequential `gdn_scan_cols`: hoist gate math + `SG=16, CPW=8`**
+- [~] **4.1 Quick win on sequential `gdn_scan_cols`: hoist gate math + `SG=16, CPW=8`**
   - **Target:** `src/gpu/sycl_backend.cpp:5813-5942`
   - **Change:** Hoist `beta`/`decay` `exp`/`softplus` transcendentals out of the 4096-lane inner loop into `gdn_prep_qk` (or per-head buffer) and run SIMD16 (`CPW=8`) under auto-large-GRF.
   - **Expected:** **−25% sequential scan** (`202 → 151 ms` @ T=2K; T=1 decode `−22%` per scan). Useful both immediately and as the `T<32` / decode kernel.
   - **Gate:** f64 oracle check on 0.8B; chunk-invariance test; rerun determinism.
-  - **Result:** _TBD_
+  - **Result:** 🟡 **Hoist landed, SG=16 not yet.** `gdn_prep_qk` (already launched, so no extra launch per layer) now writes `[β | decay]` per (token, value head) into a small staging buffer and the scan loads them, instead of evaluating sigmoid + softplus + 3 exp in every lane of every column. Same expressions → **bitwise identical**: 9B all-position logits at 1 and 2 cards (2 value heads per key head) and 27B final logits after a 2048-token prefill (3 per key head) vs a baseline worktree build. **Same-session 27B A/B: pp512 1,661 → 1,781 (+7.2%), pp2048 1,991 → 2,123 tok/s (+6.6%)**; decode unchanged (19.22). The SG=16/CPW=8 variant changes the reduction order (not bitwise) and is still to be measured.
 
 - [ ] **4.2 Implement Chunked WY-Form Gated DeltaNet Prefill (`C=32` split-BF16 or `C=64` XMX)**
   - **Target:** `src/gpu/sycl_backend.cpp`, `src/gpu/gpu_model.cpp` (pre-allocated ~64–100 MiB scratch)
@@ -210,14 +215,14 @@
 
 ### Phase 5 — Max Context Expansion: Crown Jewel (`98K → 188K–210K` Pure BF16 → `262,144` Full Window)
 
-- [ ] **5.1 Add `--no-vision` / text-only engine mode (+1.22 GiB on GPU 0 → 188K+ pure BF16)**
+- [x] **5.1 Add `--no-vision` / text-only engine mode (+1.22 GiB on GPU 0 → 188K+ pure BF16)**
   - **Target:** `src/gpu/gpu_model.cpp:293-296,975-981`, `src/gpu/vision_model.cpp:80-148`, `serve/engine.py:46-116`, `serve/server.py`
   - **Change:** Add an explicit `load_vision=False` / `--no-vision` toggle (and/or lazy/host-offloaded vision weights) so text-only deployments do not load 0.854 GiB vision weights + 0.357 GiB patch scratch + 10 MiB feature buffer onto card 0. Reject media cleanly with capability error when disabled.
   - **Expected:** Balances GPU 0/1 perfectly (`6.17 / 6.17 GiB` @ 4K) and immediately raises sealed pure-BF16 max context from **`147,456 → 188,416` tokens** (+40K tokens!).
   - **Gate:** Sealed prewarm + `tools/longctx.sh` retrieval test at ≥180K tokens.
-  - **Result:** _TBD_
+  - **Result:** ✅ `GpuModel(..., load_vision)` + a trailing `vision` argument on `oracle_open`/`oracle_spec_open`; `--no-vision` on server/chat/bench/longctx/`qwen-gpu`. **MTP engines never load the tower** (media is refused with speculative decoding anyway), a free +1.24 GiB on card 0 for MTP serving. Measured at 98,304: free **2.11 / 3.34 → 3.35 / 3.35 GiB** (the tower costs exactly 1.24 GiB on card 0); text logits bitwise unchanged. **Gate passed at 188,416 (auto plan): sealed real ingest of 187,803 tokens in 137.3 s (1,368 tok/s), 4/4 needles (~38K–150K), decode 14.40 tok/s at 188K, 0.57 / 0.57 GiB free.** Media now gets a clean HTTP 400 ("vision tower is not loaded (--no-vision)"), streaming or not, checked before the generator starts.
 
-- [ ] **5.2 Reclaim wasted static VRAM & fix `auto_max_seq` planner**
+- [x] **5.2 Reclaim wasted static VRAM & fix `auto_max_seq` planner**
   - **Target:** `src/gpu/gpu_model.h:183`, `src/gpu/gpu_model.cpp:833-1000`, `serve/chatlib.py:90-153`
   - **Change:**
     - Delete dead `red2_f32` (`20 MiB/card`, allocated at `gpu_model.cpp:922`, never referenced).
@@ -225,7 +230,7 @@
     - Store RoPE tables in BF16 or compute on-the-fly (`~32 MiB/card` at 262K).
     - Update `serve/chatlib.py` `auto_max_seq` to account for `--no-vision`, SDPA scratch savings, and KV precision instead of hardcoded 0.75 GiB skew / 320 MiB chunk fudge factors.
   - **Expected:** Combined with Phase 2.2 SDPA scratch reclamation, reaches **`~205K–210K` pure BF16** (text-only) or **`~165K–170K`** with vision!
-  - **Result:** _TBD_
+  - **Result:** ✅ `red2_f32` deleted; GDN snapshots MTP-only (plain serving never rolls back part of a prompt — a diverging prefix re-prefills); together +0.09 GiB/card. RoPE-in-BF16 deferred (~1K tokens). **Planner rewritten for BF16**: reads the checkpoint's text / vision / MTP tensor bytes from the safetensors headers, plans each card (vision + patch scratch on card 0 only when loaded, MTP only with MTP), calibrated on 27B (static = text/2 + chunk scratch + 0.15 GiB; vision +0.38 GiB scratch; MTP +0.22 GiB), 0.5 GiB reserve, 8K steps; Q8 keeps its old calibration. **27B BF16 auto contexts: 98,304 → 147,456 (vision), → 188,416 (text-only), MTP 81,920 → 155,648** — every one validated sealed: vision 146,853-token real ingest 4/4 needles (0.60 / 1.83 GiB free), text-only as in 5.1, MTP bitwise == plain greedy on a 147,360-token prompt (25.6 vs 14.7 tok/s, 0.68 / 0.68 GiB free). Over a long run ~60 MiB of free memory goes to the driver with the seal held (compiled attention partitions), inside the reserve. The serve tests pin the three plans. *(Plan's 205K–210K estimate assumed more reclaimable memory than exists; 188,416 is the measured text-only ceiling with a 0.5 GiB reserve.)*
 
 - [ ] **5.3 Implement KV-cache-only quantization (`--kv-cache fp8` / `q8_0`) while keeping 100% BF16 weights**
   - **Target:** `src/gpu/gpu_model.cpp:833-877`, `src/gpu/esimd_attn.cpp`, `src/gpu/sycl_backend.cpp`
@@ -341,9 +346,9 @@ Update **Actual** as phases are checked off:
 
 | Metric | Baseline (`06e3fe1`) | Pure-BF16 Target (Phases 1–6) | Stretch Target (+Phase 7) | Actual (Validated) |
 |---|---:|---:|---:|---:|
-| **Prefill `T=2048`** | `1,926 tok/s` (`1.06 s`) | **`3,800–4,400 tok/s`** | **`5,500–7,000 tok/s`** (INT8 XMX) | `1,984 tok/s` (Ph 2, +3%; `T=65,536`: `1,183 → 1,809 tok/s`) |
+| **Prefill `T=2048`** | `1,926 tok/s` (`1.06 s`) | **`3,800–4,400 tok/s`** | **`5,500–7,000 tok/s`** (INT8 XMX) | `2,123 tok/s` (Ph 2 SDPA + Ph 4.1 gate hoist, bitwise; `T=65,536`: `1,183 → 1,809 tok/s` Ph 2). Opt-in exchanges: `2,137` scatter (bitwise; under investigation) / `2,241` bf16 (quality trade) — measured before Ph 4.1 |
 | **Prefill `98K` real ingest** | `932 tok/s` (`105 s`) | **`2,500–2,900 tok/s`** (`34–39 s`) | **`3,500+ tok/s`** (`<28 s`) | **`1,573 tok/s` (`62.5 s`), sealed, 4/4 needles (Ph 2; same-session baseline `913 tok/s`, `107.7 s`)** |
 | **Plain `T=1` decode (`512`/`2K`)** | `19.2 tok/s` (`52.1 ms`) | **`20.0–20.6 tok/s`** | **`~24 tok/s`** (`BF12`) | _pending_ |
 | **Speculative decode (code/edit, shallow)** | `33–40 tok/s` (divergent) | **`55–71 tok/s` (bit-exact)** | **`80–100+ tok/s`** (shortlist+tree) | **`55.5` code / `55.3` reasoning / `68.1` edit / `35.2` prose, bit-exact (k=6, Ph 1)** |
 | **Speculative decode (`98K` context)** | `24.1 tok/s` (synth) | **`35–40 tok/s`** (Ph 1) | **`55–68 tok/s`** (7.1+7.2) | **`32.0 tok/s` @ 91.5K real prompt, bit-exact (Ph 1)** |
-| **Max Context (2× 32 GiB, sealed)** | `98K` auto (`147K` max) | **`188K–210K` pure BF16** | **`262,144`** (FP8 KV or `BF12`) | _pending_ (Ph 2.2 freed `+0.40 GiB`/card ≈ `+13K` tokens; planner unchanged) |
+| **Max Context (2× 32 GiB, sealed)** | `98K` auto (`147K` max) | **`188K–210K` pure BF16** | **`262,144`** (FP8 KV or `BF12`) | **auto `188,416` text-only / `147,456` with vision / `155,648` MTP — all pure BF16, sealed real-ingest validated (Ph 2.2 + 5.1 + 5.2)** |

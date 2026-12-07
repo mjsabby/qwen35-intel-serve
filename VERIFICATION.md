@@ -105,6 +105,29 @@ think block before answering, which made the old 48-token probe a near-tie on
 its first token -- the same GEMM-tier build scored 1/4 that way while the
 fused tier scored 4/4, and both score 4/4 in the chat frame.
 
+The Gated DeltaNet gates (β and the decay) moved from every lane of the
+column-parallel scan into the prep kernel, once per (token, value head). Same
+expressions, so the gate is bitwise identity against a baseline worktree
+build: 9B all-position logits at one and two cards (two value heads per key
+head) and 27B final logits after a 2048-token prefill (three per key head) are
+byte-identical. Same-session 27B: pp512 1661.4 -> 1781.1, pp2048 1991.4 ->
+2123.2 tok/s, decode unchanged.
+
+The BF16 context plans are validated at the planned sizes, sealed, on
+Qwen3.8-27B at two cards:
+
+| plan | gate | free after prewarm | result |
+|---|---|---:|---|
+| 188,416 text-only (`--no-vision`) | real 187,803-token ingest + 4 needles | 0.57 / 0.57 GiB | 137.3 s ingest, 4/4, decode 14.40 tok/s at 188K |
+| 147,456 with vision | real 146,853-token ingest + 4 needles | 0.60 / 1.83 GiB | 99.8 s ingest, 4/4, decode 15.03 tok/s at 147K |
+| 155,648 MTP (no vision tower) | `tools/spec_exact.sh` on a 147,360-token prompt | 0.68 / 0.68 GiB | rows / rollback / abandon ok, 96/96 bitwise, 25.64 vs 14.65 tok/s |
+
+Free memory fell ~60 MiB over each long run with the seal held (driver-side,
+most likely compiled attention partitions); the 0.5 GiB planning reserve
+covers it. `--no-vision` leaves text logits bitwise unchanged, refuses media
+with HTTP 400 before a stream starts, and passes the live API suite; so does
+MTP without the tower (65/65 each on 0.8B).
+
 At depth 2048, the new path and the previous production decode path select
 the same token; mean/p99/max absolute logit differences are
 0.0109/0.0391/0.125. Two independent runs of the new path are bitwise

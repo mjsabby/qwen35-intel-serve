@@ -91,6 +91,9 @@ Deepest-position sealed prewarm passes at:
 | 27B BF16 MTP, 2 GPU | 81,920 | 1.71 / 2.94 GiB |
 | 27B BF16 MTP, 2 GPU (real 91,557-token ingest + MTP decode) | 98,304 | 0.89 / 2.12 GiB |
 | 27B BF16, 2 GPU (fused prefill attention, real 98,307-token ingest) | 98,912 | 2.00 / 3.23 GiB |
+| 27B BF16, 2 GPU, auto plan (real 146,853-token ingest, 4/4 needles) | 147,456 | 0.60 / 1.83 GiB |
+| 27B BF16 text-only (`--no-vision`), 2 GPU, auto plan (real 187,803-token ingest, 4/4 needles) | 188,416 | 0.57 / 0.57 GiB |
+| 27B BF16 MTP, 2 GPU, auto plan (147,360-token prompt, MTP bitwise == plain) | 155,648 | 0.68 / 0.68 GiB |
 | 35B-A3B Q8, 2 GPU | 262,144 | 10.45 / 11.63 GiB |
 | 35B-A3B Q8 MTP, 2 GPU | 262,144 | 9.74 / 10.93 GiB |
 
@@ -120,8 +123,10 @@ numbers that are current, and the measured llama.cpp SYCL comparison, are in
 
 Current recommended modes:
 
-- 27B throughput: BF16 + MTP, two cards.
-- 27B maximum context: Q8 plain, two cards.
+- 27B throughput: BF16 + MTP, two cards (auto context 155,648).
+- 27B maximum context at BF16 quality: BF16 `--no-vision`, two cards (auto
+  188,416); with vision, 147,456.
+- 27B maximum context overall: Q8 plain, two cards (262,144).
 - 27B one-card: Q8 plain, conservative 16K context.
 - 35B-A3B: Q8 plain, two cards. MTP currently regresses this workload.
 
@@ -185,7 +190,22 @@ decode from the old 11.28 tok/s near 96K to 16.43 tok/s at 98K. The same was
 true of the prefill slope: the fused SDPA tier halves the second-half chunk
 cost of a 98K ingest (729 → 1497 tok/s).
 
-Still to run: 27B BF16 MTP near 81K, 27B Q8 one-card near 16K, 27B Q8 two-card
+**Planned contexts at the new auto plan (2026-12-07).** Text-only
+(`--no-vision`) at 188,416 ingests 187,803 real tokens in 137.3 s (1367.9
+tok/s; per-chunk 1641.0 -> 1201.2 tok/s), decodes 17.29 / 15.53 / 14.40 tok/s
+at 65K / 131K / 188K, recovers 4/4 needles from ~38K-150K, and keeps the seal;
+with vision at 147,456 the same gate ingests 146,853 tokens in 99.8 s and also
+recovers 4/4. Free memory after prewarm is 0.57 / 0.57 and 0.60 / 1.83 GiB, as
+the planner's reserve predicts; over each run it fell by ~60 MiB with the seal
+held, i.e. driver-side growth (most likely the compiled prefill-attention
+partitions, one per new context length), which the 0.5 GiB reserve covers.
+MTP at 155,648 keeps greedy MTP bitwise equal to plain decoding on a
+147,360-token prompt (25.64 vs 14.65 tok/s, acceptance 0.74). Retrieval asks
+each needle after a reset and a full re-prefill: a Gated DeltaNet cache cannot
+roll back to an arbitrary position, so a prompt that diverges inside the
+cached tokens re-ingests everything (see "GDN-aware prefix reuse" below).
+
+Still to run: 27B Q8 one-card near 16K, 27B Q8 two-card
 near 262K, and 35B-A3B Q8 near 262K. Do not describe 262K as fully
 production-proven until at least the 35B Q8 full ingest and its retrieval
 check complete. Output comparison between chunk sizes is also not implemented
@@ -290,6 +310,33 @@ anything here. At the new default, 27B BF16 T=2048 (baseline 1.128 s):
 | GDN projections | 12.8% |
 
 ### Cross-card reduction — partly done, the interesting part is open
+
+**Update (2026-12-07).** The deterministic scatter hang is root-caused and
+fixed, and both byte-saving exchanges work, but neither is the default yet:
+
+- The trigger was the all-gather: it pulled each card's reduced half straight
+  out of the peer's *output* buffer while that card's own gather copy was
+  writing the other half of the same buffer, so one allocation was read by one
+  card and written by the other at the same time (GuC job timeout, GT reset;
+  every 27B pp2048 and 0.8B at `--chunk 5120`). The reduced half now goes to a
+  separate send region of `comm_`, and the bf16 exchange gets its own send
+  buffer (`comm_tx_`) for the same reason. Both repros pass; scatter stays
+  bitwise identical to the full-width exchange.
+- `ORACLE_GPU_ALLREDUCE=scatter` (now size-selected: reduce-scatter for
+  collectives of at least 1 MiB, the full-width exchange for decode):
+  27B pp512/pp2048 1648 -> 1741 / 1984 -> 2137 tok/s (+5.6% / +7.7%). One 27B
+  run in this mode still hit a GT reset whose first timed-out job was the
+  kernel driver's own (`guc_id=0`, "not started"); not reproduced on 0.8B, so
+  it stays opt-in until a 50-iteration stress gate passes. Next lead: copy
+  offload disabled (`UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD=1`), to see whether
+  the driver's copy-engine work is what starves.
+- `ORACLE_GPU_ALLREDUCE=bf16`: 1817 / 2241 tok/s (+10.3% / +13.0%), but on
+  0.8B two cards against the f64 oracle max |d| 0.503 vs 0.343 (mean +3.9%),
+  so it is a quality trade, opt-in only.
+- `tools/repro_scatter_stall.cpp` no longer stalls at all on the current V2
+  adapter; its lazy-flush deadlock was never the engine's trigger.
+
+The history below is kept as found.
 
 The reduce and the round are now one kernel (`Backend::allreduce_round_pair`),
 which is bitwise identical to the old two-call form and worth +2.3% on BF16
@@ -524,9 +571,19 @@ post-seal growth.
 
 ## Priority 1: feature extensions
 
+- GDN-aware prefix reuse: a Gated DeltaNet cache can only roll back to a
+  position whose recurrent state was saved, so today a follow-up prompt that
+  diverges anywhere inside the cached tokens (a client editing history, a
+  template dropping old reasoning) resets and re-prefills the whole context:
+  ~137 s at 188K. Snapshotting the conv/recurrent state (73.4 MiB per card on
+  27B, one copy per saved position) at each prompt boundary would let such a
+  turn roll back to the last boundary it shares and re-prefill only the tail.
+  The plain engine no longer allocates the MTP-only snapshot buffers, so this
+  needs its own reservation (and planner term).
 - Media plus MTP: the current server rejects image/video with speculative
   decoding. Correct support requires draft state to start from the same
-  materialized multimodal prefix and preserve its 3-D positions.
+  materialized multimodal prefix and preserve its 3-D positions. (MTP engines
+  now skip the vision tower entirely; this would need it back.)
 - Broader JSON Schema: current strict grammar covers the documented local
   subset. Add `$ref`/`$defs`, `anyOf`/`oneOf`, numeric bounds, string length
   and patterns, array maxima/uniqueness, then extend C++ and token-level
@@ -549,6 +606,9 @@ Done this pass:
   `oracle_forward_vision`), and the unused private `moe_gemv_all_q8` kernel.
   `oracle_open` lost two parameters, so the shared library and `serve/engine.py`
   must be rebuilt together.
+- `oracle_open` and `oracle_spec_open` gained a trailing `vision` argument
+  (2026-12-07; `--no-vision`, and MTP opens without the tower), the same
+  rebuild-together rule.
 
 Still open:
 
