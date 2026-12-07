@@ -10,6 +10,8 @@
 // clang-format on
 #include "gpu/esimd_attn.h"
 
+#include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 using namespace sycl::ext::intel::esimd;
@@ -1014,6 +1016,292 @@ void qwen_gqa_pv_rows(sycl::queue &q, const QwenGqaRowsParams &p)
     else
     {
         throw std::invalid_argument("qwen_gqa_pv_rows supports only exact GQA4/GQA6");
+    }
+}
+
+// Fused XMX decode attention (see esimd_attn.h). RB is the number of 8-row
+// DPAS blocks one work-group holds (rows x G query heads of a KV head, padded
+// to 8); larger blocks run as several row groups, adjacent in the launch so
+// the groups of one split share its K/V tiles through L2.
+template <int G, int RB>
+void qwen_xmx_group(sycl::queue &q, const QwenXmxParams &p)
+{
+    constexpr int H = 256;
+    constexpr int NT = 8;       // threads per work-group
+    constexpr int BK = 128;     // keys per tile: 16 per thread for Q.K^T
+    constexpr int KS = H / 16;  // DPAS k-steps over the head dimension
+    constexpr int PK = BK / 16; // DPAS k-steps over a tile's keys
+    constexpr int MP = RB * 8;
+    // SLM: Q in DPAS A-operand blocks, the tile's f32 scores [MP][BK], the
+    // probabilities' three bf16 terms in A-operand blocks, per-row rescales.
+    constexpr uint32_t OFF_Q = 0;
+    constexpr uint32_t OFF_S = OFF_Q + MP * H * 2;
+    constexpr uint32_t OFF_PH = OFF_S + MP * BK * 4;
+    constexpr uint32_t OFF_PM = OFF_PH + MP * BK * 2;
+    constexpr uint32_t OFF_PL = OFF_PM + MP * BK * 2;
+    constexpr uint32_t OFF_A = OFF_PL + MP * BK * 2;
+    constexpr uint32_t SLM = OFF_A + MP * 4;
+    const int64_t M0 = p.M0;
+    const int kh = p.kh;
+    const int C = p.split;
+    const int64_t m_max = M0 + p.rows - 1;
+    const int ns = static_cast<int>((m_max + C - 1) / C);
+    const int64_t n = static_cast<int64_t>(kh) * G;
+    const int live = p.rows * G;
+    const int groups = (live + MP - 1) / MP;
+    const bf16 *Q = static_cast<const bf16 *>(p.q);
+    const bf16 *K = static_cast<const bf16 *>(p.K);
+    const bf16 *V = static_cast<const bf16 *>(p.V);
+    float *P = p.partials;
+    // Rows past m_max read as zeros; a row's keys past its own end are masked
+    // by index, so they never reach its softmax or its P.V products.
+    const unsigned surf_w = static_cast<unsigned>(kh * H * 2 - 1);
+    const unsigned surf_h = static_cast<unsigned>(m_max - 1);
+    constexpr int64_t stride = H + 2;
+
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(groups) * kh * ns * NT), sycl::range<1>(NT)),
+        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+            slm_init<SLM>();
+            constexpr float NEG_INF = -std::numeric_limits<float>::infinity();
+            const int t = static_cast<int>(item.get_local_id(0));
+            const int wg = static_cast<int>(item.get_group(0));
+            const int grp = wg % groups;
+            const int khh = wg / (groups * ns);
+            const int s = (wg / groups) % ns;
+            const int mbase = grp * MP;
+            const int64_t k_begin = static_cast<int64_t>(s) * C;
+            const int64_t k_end = k_begin + C < m_max ? k_begin + C : m_max;
+
+#pragma unroll
+            for (int j = 0; j < RB; ++j)
+            {
+                const int m = t + j * NT;
+                simd<bf16, H> qrow;
+                if (mbase + m < live)
+                {
+                    const int r = (mbase + m) / G, g = (mbase + m) % G;
+                    qrow.copy_from(Q + (static_cast<int64_t>(r) * n + khh * G + g) * H);
+                }
+                else
+                {
+                    qrow = simd<float, H>(0.0f);
+                }
+                const int rb = m / 8, i = m % 8;
+#pragma unroll
+                for (int ks = 0; ks < KS; ++ks)
+                {
+                    simd<bf16, 16> piece = qrow.template select<16, 1>(ks * 16);
+                    slm_block_store<bf16, 16>(OFF_Q + ((rb * KS + ks) * 8 + i) * 32, piece);
+                }
+            }
+            barrier();
+
+            float m_run[RB];
+            float l_run[RB];
+            simd<float, 128> acc[RB][2];
+#pragma unroll
+            for (int j = 0; j < RB; ++j)
+            {
+                m_run[j] = NEG_INF;
+                l_run[j] = 0.0f;
+                acc[j][0] = 0.0f;
+                acc[j][1] = 0.0f;
+            }
+
+            for (int64_t kb = k_begin; kb < k_end; kb += BK)
+            {
+                // Scores for this thread's 16 keys, all rows. The transposed
+                // 32-bit 2D load of K is the VNNI B operand directly.
+                simd<float, 128> sc[RB];
+#pragma unroll
+                for (int rb = 0; rb < RB; ++rb)
+                {
+                    sc[rb] = 0.0f;
+                }
+#pragma unroll
+                for (int ks = 0; ks < KS; ++ks)
+                {
+                    simd<uint32_t, 128> k32 =
+                        sycl::ext::intel::experimental::esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                            reinterpret_cast<const uint32_t *>(K), surf_w, surf_h, surf_w, (khh * H + ks * 16) / 2,
+                            static_cast<int>(kb + 16 * t));
+                    simd<bf16, 256> bk = k32.template bit_cast_view<bf16>();
+#pragma unroll
+                    for (int rb = 0; rb < RB; ++rb)
+                    {
+                        simd<bf16, 128> a = slm_block_load<bf16, 128>(OFF_Q + (rb * KS + ks) * 256);
+                        sc[rb] = xmx::dpas<8, 8, float, float, bf16, bf16>(sc[rb], bk, a);
+                    }
+                }
+#pragma unroll
+                for (int rb = 0; rb < RB; ++rb)
+                {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                    {
+                        simd<float, 16> row = sc[rb].template select<16, 1>(i * 16);
+                        slm_block_store<float, 16>(OFF_S + ((rb * 8 + i) * BK + 16 * t) * 4, row);
+                    }
+                }
+                barrier();
+
+                // Online softmax, one thread per row.
+#pragma unroll
+                for (int j = 0; j < RB; ++j)
+                {
+                    const int m = t + j * NT;
+                    const int64_t row_end = mbase + m < live ? M0 + (mbase + m) / G : 0;
+                    const int64_t lim = (row_end < k_end ? row_end : k_end) - kb;
+                    const int nvalid = lim <= 0 ? 0 : (lim >= BK ? BK : static_cast<int>(lim));
+                    simd<float, BK> srow = slm_block_load<float, BK>(OFF_S + m * BK * 4);
+                    simd<int, BK> idx(0, 1);
+                    srow.merge(simd<float, BK>(NEG_INF), idx >= nvalid);
+                    float alpha = 1.0f;
+                    simd<float, BK> pr = 0.0f;
+                    if (nvalid > 0)
+                    {
+                        const float tile_max = hmax<float>(srow);
+                        const float m_new = m_run[j] > tile_max ? m_run[j] : tile_max;
+                        simd<float, 1> shift = m_run[j] - m_new;
+                        alpha = exp(shift)[0];
+                        pr = exp(srow - m_new);
+                        l_run[j] = l_run[j] * alpha + reduce<float>(pr, std::plus<>());
+                        m_run[j] = m_new;
+                    }
+                    simd<bf16, BK> ph = pr;
+                    const simd<float, BK> r1 = pr - simd<float, BK>(ph);
+                    simd<bf16, BK> pm = r1;
+                    simd<bf16, BK> pl = r1 - simd<float, BK>(pm);
+                    const int rb = m / 8, i = m % 8;
+#pragma unroll
+                    for (int kstep = 0; kstep < PK; ++kstep)
+                    {
+                        const uint32_t off = ((rb * PK + kstep) * 8 + i) * 32;
+                        simd<bf16, 16> hpart = ph.template select<16, 1>(kstep * 16);
+                        simd<bf16, 16> mpart = pm.template select<16, 1>(kstep * 16);
+                        simd<bf16, 16> lpart = pl.template select<16, 1>(kstep * 16);
+                        slm_block_store<bf16, 16>(OFF_PH + off, hpart);
+                        slm_block_store<bf16, 16>(OFF_PM + off, mpart);
+                        slm_block_store<bf16, 16>(OFF_PL + off, lpart);
+                    }
+                    slm_scalar_store<float>(OFF_A + m * 4, alpha);
+                }
+                barrier();
+
+                // P.V for this thread's 32 output dims, all rows.
+#pragma unroll
+                for (int rb = 0; rb < RB; ++rb)
+                {
+                    simd<float, 8> a8 = slm_block_load<float, 8>(OFF_A + rb * 32);
+                    simd<float, 128> rescale = a8.template replicate_vs_w_hs<8, 1, 16, 0>(0);
+                    acc[rb][0] *= rescale;
+                    acc[rb][1] *= rescale;
+                }
+#pragma unroll
+                for (int kstep = 0; kstep < PK; ++kstep)
+                {
+#pragma unroll
+                    for (int nb = 0; nb < 2; ++nb)
+                    {
+                        simd<bf16, 256> bv =
+                            sycl::ext::intel::experimental::esimd::lsc_load_2d<bf16, 16, 16, 1, false, true>(
+                                V, surf_w, surf_h, surf_w, khh * H + 32 * t + 16 * nb,
+                                static_cast<int>(kb + 16 * kstep));
+#pragma unroll
+                        for (int rb = 0; rb < RB; ++rb)
+                        {
+                            const uint32_t off = (rb * PK + kstep) * 256;
+                            simd<bf16, 128> ah = slm_block_load<bf16, 128>(OFF_PH + off);
+                            simd<bf16, 128> am = slm_block_load<bf16, 128>(OFF_PM + off);
+                            simd<bf16, 128> al = slm_block_load<bf16, 128>(OFF_PL + off);
+                            acc[rb][nb] = xmx::dpas<8, 8, float, float, bf16, bf16>(acc[rb][nb], bv, ah);
+                            acc[rb][nb] = xmx::dpas<8, 8, float, float, bf16, bf16>(acc[rb][nb], bv, am);
+                            acc[rb][nb] = xmx::dpas<8, 8, float, float, bf16, bf16>(acc[rb][nb], bv, al);
+                        }
+                    }
+                }
+                barrier();
+            }
+
+#pragma unroll
+            for (int rb = 0; rb < RB; ++rb)
+            {
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                {
+                    const int m = mbase + rb * 8 + i;
+                    if (m < live && k_begin < M0 + m / G)
+                    {
+                        const int r = m / G, g = m % G;
+                        float *dst = P + ((static_cast<int64_t>(r) * n + khh * G + g) * ns + s) * stride;
+                        simd<float, 16> v0 = acc[rb][0].template select<16, 1>(i * 16);
+                        simd<float, 16> v1 = acc[rb][1].template select<16, 1>(i * 16);
+                        v0.copy_to(dst + 32 * t);
+                        v1.copy_to(dst + 32 * t + 16);
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < RB; ++j)
+            {
+                const int m = mbase + t + j * NT;
+                if (m < live && k_begin < M0 + m / G)
+                {
+                    const int r = m / G, g = m % G;
+                    float *dst = P + ((static_cast<int64_t>(r) * n + khh * G + g) * ns + s) * stride;
+                    dst[H] = m_run[j];
+                    dst[H + 1] = l_run[j];
+                }
+            }
+        });
+}
+
+template <int G>
+void qwen_xmx_exact(sycl::queue &q, const QwenXmxParams &p)
+{
+    // Up to 32 rows per work-group: past that, the SLM a group needs halves
+    // the groups resident per Xe-core, which costs more than re-reading K/V
+    // from L2 for a second row group.
+    const int live = p.rows * G;
+    switch ((std::min(live, 32) + 7) / 8)
+    {
+    case 1:
+        qwen_xmx_group<G, 1>(q, p);
+        break;
+    case 2:
+        qwen_xmx_group<G, 2>(q, p);
+        break;
+    case 3:
+        qwen_xmx_group<G, 3>(q, p);
+        break;
+    default:
+        qwen_xmx_group<G, 4>(q, p);
+        break;
+    }
+}
+
+void qwen_xmx_attn(sycl::queue &q, const QwenXmxParams &p)
+{
+    if (p.rows < 1)
+    {
+        return;
+    }
+    if (p.split < 128 || p.split % 128 != 0)
+    {
+        throw std::invalid_argument("qwen_xmx_attn: split must be a multiple of 128 keys");
+    }
+    if (p.G == 4)
+    {
+        qwen_xmx_exact<4>(q, p);
+    }
+    else if (p.G == 6)
+    {
+        qwen_xmx_exact<6>(q, p);
+    }
+    else
+    {
+        throw std::invalid_argument("qwen_xmx_attn supports only exact GQA4/GQA6");
     }
 }
 

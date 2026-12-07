@@ -128,6 +128,32 @@ struct QwenGqaRowsParams
 void qwen_gqa_scores_rows(sycl::queue &q, const QwenGqaRowsParams &p);
 void qwen_gqa_pv_rows(sycl::queue &q, const QwenGqaRowsParams &p);
 
+// Fused XMX (DPAS) form of the same tier, for T = 1 and for blocks of
+// decode rows alike. One work-group of eight threads per (KV head, split of
+// `split` keys, group of up to 32 query rows), where the rows are the block's
+// rows x the G query heads of that KV head. Per 128-key tile: Q.K^T on DPAS,
+// a per-row online softmax (each row owned by one thread, fixed reductions),
+// then P.V on DPAS with each f32 probability split into three bf16 terms, so
+// the products keep f32 precision. A row's arithmetic never depends on which
+// other rows share the launch: row r is bitwise the T = 1 result at
+// M = M0 + r with the same split. Partials match the PV kernels' layout and
+// combine: acc[256] unnormalized, then the split max and denominator.
+//   q        [rows][kh*G][256] bf16
+//   partials [rows][kh*G][nsplit of the widest row][258] f32
+struct QwenXmxParams
+{
+    const void *q;
+    const void *K;          // [M0 + rows - 1, kh, 256] bf16
+    const void *V;          // [M0 + rows - 1, kh, 256] bf16
+    float *partials;
+    int64_t M0;             // row r attends keys [0, M0 + r)
+    int rows;
+    int G, kh;
+    int split;              // keys per partial, a multiple of 128
+};
+
+void qwen_xmx_attn(sycl::queue &q, const QwenXmxParams &p);
+
 } // namespace esimd
 } // namespace gpu
 } // namespace oracle

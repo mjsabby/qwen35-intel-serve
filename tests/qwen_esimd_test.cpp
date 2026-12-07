@@ -383,6 +383,176 @@ bool run_rows_case(sycl::queue &q, int G, int64_t M0, int rows, int pv_chunk,
     return mismatches == 0;
 }
 
+// Random Q (pre-scaled by qscale), K and V for `rows` decode rows at M0.
+struct XmxInputs
+{
+    std::vector<bf16> q, k, v;
+};
+
+XmxInputs xmx_inputs(int G, int64_t M0, int rows, float qscale, uint32_t seed)
+{
+    constexpr int H = 256;
+    constexpr int kh = 2;
+    const int64_t m_max = M0 + rows - 1;
+    XmxInputs in;
+    in.q.resize(static_cast<size_t>(rows) * kh * G * H);
+    in.k.resize(static_cast<size_t>(m_max) * kh * H);
+    in.v.resize(in.k.size());
+    uint32_t rng = seed;
+    for (bf16 &x : in.q)
+    {
+        x = bf16(random_signed(rng) * qscale);
+    }
+    for (bf16 &x : in.k)
+    {
+        x = bf16(random_signed(rng));
+    }
+    for (bf16 &x : in.v)
+    {
+        x = bf16(random_signed(rng));
+    }
+    return in;
+}
+
+// Partials [rows][kh*G][nsplit of the widest row][258] from qwen_xmx_attn.
+std::vector<float> run_xmx(sycl::queue &q, const XmxInputs &in, int G, int64_t M0, int rows, int split, int row0)
+{
+    constexpr int H = 256;
+    constexpr int kh = 2;
+    const int n = kh * G;
+    const int64_t m_max = M0 + rows - 1;
+    const int ns = static_cast<int>((m_max + split - 1) / split);
+    bf16 *dq = device_alloc<bf16>(q, static_cast<size_t>(rows) * n * H);
+    bf16 *dk = device_alloc<bf16>(q, in.k.size());
+    bf16 *dv = device_alloc<bf16>(q, in.v.size());
+    float *dp = device_alloc<float>(q, static_cast<size_t>(rows) * n * ns * (H + 2));
+    q.memcpy(dq, in.q.data() + static_cast<size_t>(row0) * n * H, static_cast<size_t>(rows) * n * H * sizeof(bf16));
+    q.memcpy(dk, in.k.data(), in.k.size() * sizeof(bf16));
+    q.memcpy(dv, in.v.data(), in.v.size() * sizeof(bf16));
+    q.memset(dp, 0, static_cast<size_t>(rows) * n * ns * (H + 2) * sizeof(float));
+    oracle::gpu::esimd::QwenXmxParams p{};
+    p.q = dq;
+    p.K = dk;
+    p.V = dv;
+    p.partials = dp;
+    p.M0 = M0;
+    p.rows = rows;
+    p.G = G;
+    p.kh = kh;
+    p.split = split;
+    oracle::gpu::esimd::qwen_xmx_attn(q, p);
+    std::vector<float> out(static_cast<size_t>(rows) * n * ns * (H + 2));
+    q.memcpy(out.data(), dp, out.size() * sizeof(float));
+    q.wait_and_throw();
+    sycl::free(dq, q);
+    sycl::free(dk, q);
+    sycl::free(dv, q);
+    sycl::free(dp, q);
+    return out;
+}
+
+// The fused XMX kernel against the direct f64 attention (combined in f64):
+// the same output bound as the ESIMD tier's component oracle.
+bool run_xmx_case(sycl::queue &q, int G, int64_t M, int split, float qscale)
+{
+    constexpr int H = 256;
+    constexpr int kh = 2;
+    const int n = kh * G;
+    const int ns = static_cast<int>((M + split - 1) / split);
+    const XmxInputs in = xmx_inputs(G, M, 1, qscale, 0x27d4eb2du ^ static_cast<uint32_t>(G * 131 + M));
+    const std::vector<float> part = run_xmx(q, in, G, M, 1, split, 0);
+    double err_max = 0.0, err_sum = 0.0;
+    std::vector<double> scores(static_cast<size_t>(M));
+    for (int hd = 0; hd < n; ++hd)
+    {
+        const int kvh = hd / G;
+        double mx = -1.0e300;
+        for (int64_t key = 0; key < M; ++key)
+        {
+            double a = 0.0;
+            for (int d = 0; d < H; ++d)
+            {
+                a += static_cast<double>(static_cast<float>(in.q[static_cast<size_t>(hd) * H + d])) *
+                     static_cast<double>(static_cast<float>(in.k[(static_cast<size_t>(key) * kh + kvh) * H + d]));
+            }
+            scores[static_cast<size_t>(key)] = a;
+            mx = std::max(mx, a);
+        }
+        std::vector<double> ref(H, 0.0);
+        double den = 0.0;
+        for (int64_t key = 0; key < M; ++key)
+        {
+            const double w = std::exp(scores[static_cast<size_t>(key)] - mx);
+            den += w;
+            for (int d = 0; d < H; ++d)
+            {
+                ref[static_cast<size_t>(d)] +=
+                    w * static_cast<double>(static_cast<float>(in.v[(static_cast<size_t>(key) * kh + kvh) * H + d]));
+            }
+        }
+        const float *base = &part[static_cast<size_t>(hd) * ns * (H + 2)];
+        double gm = -1.0e300;
+        for (int s = 0; s < ns; ++s)
+        {
+            gm = std::max(gm, static_cast<double>(base[s * (H + 2) + H]));
+        }
+        std::vector<double> got(H, 0.0);
+        double gden = 0.0;
+        for (int s = 0; s < ns; ++s)
+        {
+            const double w = std::exp(static_cast<double>(base[s * (H + 2) + H]) - gm);
+            gden += w * base[s * (H + 2) + H + 1];
+            for (int d = 0; d < H; ++d)
+            {
+                got[static_cast<size_t>(d)] += w * base[s * (H + 2) + d];
+            }
+        }
+        for (int d = 0; d < H; ++d)
+        {
+            const double e = std::abs(got[static_cast<size_t>(d)] / gden - ref[static_cast<size_t>(d)] / den);
+            err_max = std::max(err_max, e);
+            err_sum += e;
+        }
+    }
+    const bool ok = err_max < 2.0e-5;
+    std::printf("xmx G=%d M=%lld split=%d qscale=%.4f: out_mean=%.3e out_max=%.3e %s\n", G,
+                static_cast<long long>(M), split, qscale, err_sum / (static_cast<double>(n) * H), err_max,
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// A block of rows must give every row the partials it gets alone (T = 1 at
+// M0 + r), bit for bit: the guarantee that keeps speculative verify exact.
+bool run_xmx_rows_case(sycl::queue &q, int G, int64_t M0, int rows, int split)
+{
+    constexpr int H = 256;
+    const int n = 2 * G;
+    const int64_t m_max = M0 + rows - 1;
+    const int ns_max = static_cast<int>((m_max + split - 1) / split);
+    const XmxInputs in = xmx_inputs(G, M0, rows, 0.5f, 0x165667b1u ^ static_cast<uint32_t>(G * 977 + M0 * 7 + rows));
+    const std::vector<float> block = run_xmx(q, in, G, M0, rows, split, 0);
+    int64_t mismatches = 0;
+    for (int r = 0; r < rows; ++r)
+    {
+        const int64_t M = M0 + r;
+        const int nsplit = static_cast<int>((M + split - 1) / split);
+        const std::vector<float> alone = run_xmx(q, in, G, M, 1, split, r);
+        for (int hd = 0; hd < n; ++hd)
+        {
+            for (int s = 0; s < nsplit; ++s)
+            {
+                mismatches += std::memcmp(&block[((static_cast<size_t>(r) * n + hd) * ns_max + s) * (H + 2)],
+                                          &alone[(static_cast<size_t>(hd) * nsplit + s) * (H + 2)],
+                                          (H + 2) * sizeof(float)) != 0;
+            }
+        }
+    }
+    std::printf("xmx rows G=%d M0=%lld rows=%d split=%d: %lld differing partials %s\n", G,
+                static_cast<long long>(M0), rows, split, static_cast<long long>(mismatches),
+                mismatches == 0 ? "PASS" : "FAIL");
+    return mismatches == 0;
+}
+
 } // namespace
 
 int main()
@@ -414,6 +584,22 @@ int main()
         ok = run_rows_case(q, 6, 190, 7, 1024, 2) && ok;
         ok = run_rows_case(q, 6, 2046, 8, 1024, 4) && ok;
         ok = run_rows_case(q, 6, 33000, 8, 1024, 2) && ok;
+        // Fused XMX kernel: the f64 oracle at every split size, near-uniform
+        // and peaked attention, partial last tiles; then blocks of rows
+        // (one and two row groups, ragged split edges) against single rows.
+        ok = run_xmx_case(q, 4, 97, 512, 0.0625f) && ok;
+        ok = run_xmx_case(q, 4, 2113, 512, 0.0625f) && ok;
+        ok = run_xmx_case(q, 4, 4097, 2048, 0.5f) && ok;
+        ok = run_xmx_case(q, 6, 97, 512, 0.0625f) && ok;
+        ok = run_xmx_case(q, 6, 2048, 1024, 0.0625f) && ok;
+        ok = run_xmx_case(q, 6, 9000, 1024, 0.5f) && ok;
+        ok = run_xmx_case(q, 6, 9001, 2048, 0.0625f) && ok;
+        ok = run_xmx_rows_case(q, 4, 126, 5, 512) && ok;
+        ok = run_xmx_rows_case(q, 4, 1020, 8, 512) && ok;
+        ok = run_xmx_rows_case(q, 6, 97, 2, 512) && ok;
+        ok = run_xmx_rows_case(q, 6, 2047, 5, 1024) && ok;
+        ok = run_xmx_rows_case(q, 6, 9000, 7, 2048) && ok;
+        ok = run_xmx_rows_case(q, 6, 33000, 8, 1024) && ok;
         return ok ? 0 : 1;
     }
     catch (const std::exception &e)
