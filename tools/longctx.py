@@ -53,6 +53,20 @@ def needle_sentence(city: str, code: int) -> str:
     return f"IMPORTANT: the storage passcode for {city} is {code}. "
 
 
+def chat_frame(tokenizer, question: str) -> tuple[str, str]:
+    """The serving chat template split around the ingested context: head +
+    context + tail renders one non-thinking user turn carrying the whole
+    context plus `question`, with the assistant turn opened. Reasoning
+    checkpoints (Qwen3.8) asked as a raw completion often open a think block
+    first, which turns retrieval into a near-tie on the first token."""
+    mark = "\x00CONTEXT\x00"
+    text = tokenizer.apply_chat_template(
+        [{"role": "user", "content": mark + question}], tokenize=False,
+        add_generation_prompt=True, enable_thinking=False)
+    head, tail = text.split(mark)
+    return head, tail
+
+
 def build_stream(tokenizer, target: int, n_needles: int, seed: int):
     """Token ids plus the needles, laid out so the needles land at roughly even
     fractions of the target depth."""
@@ -108,6 +122,9 @@ def main():
     ap.add_argument("--decode-tokens", type=int, default=16)
     ap.add_argument("--answer-tokens", type=int, default=48)
     ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--raw-prompt", action="store_true",
+                    help="ask the questions as a raw completion ('Answer:') "
+                         "instead of inside a non-thinking chat turn")
     ap.add_argument("--json-out", default=None)
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
@@ -116,6 +133,12 @@ def main():
     tokenizer = load_tokenizer(args.model)
     ids, needles, picks, codes = build_stream(
         tokenizer, args.target, args.needles, args.seed)
+    if not args.raw_prompt:
+        head = tokenizer(chat_frame(tokenizer, "")[0],
+                         add_special_tokens=False)["input_ids"]
+        ids = [int(i) for i in head] + ids
+        for nd in needles:
+            nd["planned_at"] += len(head)
     # room for the ingest, every decode burst, the question and the answer
     headroom = (len(probes) * args.decode_tokens + args.answer_tokens + 512)
     max_seq = args.max_seq or (args.target + headroom)
@@ -183,7 +206,8 @@ def main():
         base = list(engine.tokens)
         for k, nd in enumerate(needles):
             q = (f"\n\nQuestion: exactly what is the storage passcode for "
-                 f"{nd['city']}? Answer with the number only.\nAnswer:")
+                 f"{nd['city']}? Answer with the number only.")
+            q = q + "\nAnswer:" if args.raw_prompt else chat_frame(tokenizer, q)[1]
             qids = [int(i) for i in
                     tokenizer(q, add_special_tokens=False)["input_ids"]]
             t0 = time.perf_counter()
