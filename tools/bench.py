@@ -61,6 +61,7 @@ def run_plain(args, cases, max_seq):
         args.model, gpus=args.gpus, max_seq=max_seq, chunk=args.chunk,
         q8=args.q8, flash_prefill=not args.no_flash_prefill,
         prewarm=True, seal_allocations=True, verbose=args.verbose,
+        vision=not args.no_vision,
     ) as engine:
         result = {
             "mode": "plain",
@@ -152,6 +153,8 @@ def main():
     parser.add_argument("--mtp-exact", action="store_true")
     parser.add_argument("--draft-k", type=int, default=6)
     parser.add_argument("--no-flash-prefill", action="store_true")
+    parser.add_argument("--no-vision", action="store_true",
+                        help="plain engine without the vision tower")
     parser.add_argument("--llama-pp", type=float, default=None,
                         help="optional externally measured llama.cpp pp t/s")
     parser.add_argument("--llama-tg", type=float, default=None,

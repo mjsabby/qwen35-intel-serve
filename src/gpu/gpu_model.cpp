@@ -240,7 +240,7 @@ void quant_q8_rows(const uint16_t *src, int64_t rows, int64_t width,
 
 GpuModel::GpuModel(const Config &cfg, const Weights &weights, Backend &backend,
                    int64_t max_seq, int64_t chunk_size, bool q8,
-                   bool enable_mtp)
+                   bool enable_mtp, bool load_vision)
     : cfg_(cfg), be_(backend), weights_(weights), g_(backend.gpus()),
       max_seq_(max_seq), chunk_(std::min<int64_t>(max_seq, chunk_size)),
       q8_(q8), mtp_enabled_(enable_mtp)
@@ -290,8 +290,11 @@ GpuModel::GpuModel(const Config &cfg, const Weights &weights, Backend &backend,
     {
         upload_mtp();
     }
-    vision_ =
-        std::make_unique<VisionModel>(cfg_, weights_.vision, be_);
+    if (load_vision)
+    {
+        vision_ =
+            std::make_unique<VisionModel>(cfg_, weights_.vision, be_);
+    }
     allocate_caches();
     allocate_scratch();
     dynamic_rope_host_.resize(
@@ -860,10 +863,14 @@ void GpuModel::allocate_caches()
                     cfg_.linear_value_head_dim * 4LL;
                 l.gdn_conv_state.push_back(be_.alloc(d, conv_bytes));
                 l.gdn_state.push_back(be_.alloc(d, state_bytes));
-                l.gdn_conv_snapshot.push_back(be_.alloc(d, conv_bytes));
-                l.gdn_state_snapshot.push_back(be_.alloc(d, state_bytes));
                 if (mtp_enabled_)
                 {
+                    // Recurrent-state snapshots back speculative verify's
+                    // rollback (73.4 MiB per card on 27B). Plain serving
+                    // never rolls back part of a prompt -- a diverging
+                    // prefix re-prefills -- so it does not pay for them.
+                    l.gdn_conv_snapshot.push_back(be_.alloc(d, conv_bytes));
+                    l.gdn_state_snapshot.push_back(be_.alloc(d, state_bytes));
                     // Sized for the widest verify block (logits_rows_):
                     // 15.6 MiB per card on 27B.
                     l.gdn_verify_raw.push_back(
@@ -931,7 +938,6 @@ void GpuModel::allocate_scratch()
         s.xn = be_.alloc(d, chunk_ * H * kB16);
         s.tmp = be_.alloc(d, chunk_ * H * kB16);
         s.red_f32 = be_.alloc(d, chunk_ * H * 4);
-        s.red2_f32 = be_.alloc(d, chunk_ * H * 4);
         s.q = be_.alloc(d, chunk_ * NlD * kB16);
         s.gate = be_.alloc(d, chunk_ * NlD * kB16);
         if (!q8_)
@@ -1049,6 +1055,11 @@ void GpuModel::reset_cache()
 
 void GpuModel::snapshot_state()
 {
+    if (!mtp_enabled_)
+    {
+        throw std::runtime_error(
+            "gpu: recurrent-state snapshots are allocated only with MTP");
+    }
     for (LayerBufs &l : layers_)
     {
         if (!l.linear)

@@ -242,6 +242,38 @@ check(kv_bytes_per_token(cfg, gpus=2, spec=True)
       == plain_slope + 4 * 128 * 2 * 2, "MTP KV slope")
 
 
+# BF16 context plans per tensor group, pinned to the sealed 27B runs that
+# validated them (147,456 with vision, 188,416 text-only, 155,648 MTP). The
+# planner reads only safetensors headers, so header-only shards stand in for
+# the 27B checkpoint's text / vision / MTP bytes.
+import struct
+import tempfile
+from serve.chatlib import auto_max_seq
+
+
+def _fake_shard(path: Path, prefix: str, nbytes: int):
+    header = json.dumps({f"{prefix}w": {"dtype": "BF16", "shape": [nbytes // 2],
+                                        "data_offsets": [0, nbytes]}}).encode()
+    path.write_bytes(struct.pack("<Q", len(header)) + header)
+
+
+with tempfile.TemporaryDirectory() as _tmp:
+    _ck = Path(_tmp)
+    (_ck / "config.json").write_text(json.dumps({"text_config": {
+        "hidden_size": 5120, "num_attention_heads": 24, "num_key_value_heads": 4,
+        "head_dim": 256, "num_hidden_layers": 64, "full_attention_interval": 4,
+        "max_position_embeddings": 262144,
+        "rope_parameters": {"partial_rotary_factor": 0.25}}}))
+    _fake_shard(_ck / "a.safetensors", "model.language_model.", 53_792_000_000)
+    _fake_shard(_ck / "b.safetensors", "model.visual.", 921_000_000)
+    _fake_shard(_ck / "c.safetensors", "mtp.", 849_000_000)
+    check(auto_max_seq(str(_ck), gpus=2) == 147456, "27B BF16 plan with vision")
+    check(auto_max_seq(str(_ck), gpus=2, vision=False) == 188416,
+          "27B BF16 text-only plan")
+    check(auto_max_seq(str(_ck), gpus=2, spec=True, vision=False) == 155648,
+          "27B BF16 MTP plan (no vision tower)")
+
+
 # Media image decode/cache and FFmpeg video sampling.
 from PIL import Image
 from serve.media import EmbedCache, load_image, load_video

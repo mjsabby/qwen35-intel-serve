@@ -193,9 +193,10 @@ const char *oracle_last_error()
 }
 
 // Qwen's visual tower ships inside the checkpoint, so there is no separate
-// projector file or placement policy to configure.
+// projector file or placement policy to configure. vision=0 leaves it
+// unloaded (text-only serving: ~1.2 GiB more context on device 0).
 void *oracle_open(const char *model, int gpus, int64_t max_seq, int64_t chunk,
-                  int q8, int flash_prefill, int verbose)
+                  int q8, int flash_prefill, int verbose, int vision)
 {
     try
     {
@@ -215,7 +216,7 @@ void *oracle_open(const char *model, int gpus, int64_t max_seq, int64_t chunk,
         context->backend->set_flash_prefill(flash_prefill != 0);
         context->model = std::make_unique<gpu::GpuModel>(
             context->config, *context->weights, *context->backend, max_seq,
-            chunk, q8 != 0);
+            chunk, q8 != 0, false, vision != 0);
         return context.release();
     }
     catch (const std::exception &e)
@@ -483,7 +484,7 @@ int oracle_jsonschema_complete(void *grammar)
 // is the mtp.* group in the base checkpoint and shares its embedding/head.
 void *oracle_spec_open(const char *model, const char * /*assistant_model*/,
                        int gpus, int64_t max_seq, int64_t chunk, int q8,
-                       int fast_verify, int verbose)
+                       int fast_verify, int verbose, int vision)
 {
     try
     {
@@ -508,7 +509,7 @@ void *oracle_spec_open(const char *model, const char * /*assistant_model*/,
         context->backend->set_flash_prefill(true);
         context->model = std::make_unique<gpu::GpuModel>(
             context->config, *context->weights, *context->backend, max_seq,
-            chunk, q8 != 0, true);
+            chunk, q8 != 0, true, vision != 0);
         context->fast_verify = fast_verify != 0;
 
         context->history.reserve(static_cast<size_t>(max_seq));

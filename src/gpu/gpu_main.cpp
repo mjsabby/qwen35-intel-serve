@@ -164,7 +164,7 @@ Runtime make_runtime(const Args &args, const Loaded &loaded,
     out.backend->set_flash_prefill(args.flag("flash-prefill"));
     out.model = std::make_unique<gpu::GpuModel>(
         loaded.config, *loaded.weights, *out.backend, max_seq, chunk,
-        args.flag("q8"), args.command == "mtp");
+        args.flag("q8"), args.command == "mtp", !args.flag("no-vision"));
     if (args.flag("prewarm"))
     {
         out.model->prewarm_scratch();
@@ -398,7 +398,7 @@ void usage()
         "  qwen-gpu mtp --model <repo|dir> --tokens CSV "
         "[--gpus 1|2] [--draft N] [--out mtp.npy]\n"
         "options: --max-seq N --chunk N --q8 --flash-prefill "
-        "--prewarm --seal-allocs 1|2\n");
+        "--prewarm --seal-allocs 1|2 --no-vision\n");
 }
 
 } // namespace

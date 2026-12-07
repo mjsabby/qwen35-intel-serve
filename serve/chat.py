@@ -20,6 +20,9 @@ def build_args(ap: argparse.ArgumentParser):
                          "(sets ONEAPI_DEVICE_SELECTOR; overrides --gpus with the pin count)")
     ap.add_argument("--q8", action="store_true")
     ap.add_argument("--no-flash-prefill", action="store_true")
+    ap.add_argument("--no-vision", action="store_true",
+                    help="text-only: do not load the vision tower (frees ~1.2 GiB on "
+                         "card 0 for context; image/video requests are rejected)")
     # auto_max_seq uses checkpoint shape, weight tier, GPU count, chunk
     # scratch and MTP cache slope; agent clients often need far more than 16K.
     ap.add_argument("--max-seq", type=int, default=None,
@@ -45,12 +48,14 @@ def resolve_max_seq(a) -> None:
     spec = bool(getattr(a, "mtp", False) or
                 getattr(a, "draft_assistant", None) or
                 getattr(a, "draft_model", None))
+    # Speculative engines never load the vision tower (media is plain-only).
+    vision = not (spec or getattr(a, "no_vision", False))
     a.max_seq = auto_max_seq(
         a.model, chunk=getattr(a, "chunk", 1024), spec=spec,
         q8=bool(getattr(a, "q8", False)),
-        gpus=int(getattr(a, "gpus", 2)))
-    print(f"[--max-seq {a.max_seq} (auto{'; speculative' if spec else ''}) "
-          f"— pass --max-seq to override]")
+        gpus=int(getattr(a, "gpus", 2)), vision=vision)
+    print(f"[--max-seq {a.max_seq} (auto{'; speculative' if spec else ''}"
+          f"{'' if vision else '; text-only'}) — pass --max-seq to override]")
 
 
 def apply_gpu_pin(a):
@@ -74,7 +79,8 @@ def make_engine(a) -> Engine:
         seal = 0 if lazy else 2
     return Engine(a.model, gpus=a.gpus, max_seq=a.max_seq, chunk=a.chunk, q8=a.q8,
                   flash_prefill=not a.no_flash_prefill, verbose=a.verbose,
-                  prewarm=not lazy, seal_allocations=seal)
+                  prewarm=not lazy, seal_allocations=seal,
+                  vision=not getattr(a, "no_vision", False))
 
 
 def make_gen_params(a, model: str) -> GenParams:
