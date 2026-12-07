@@ -1,0 +1,343 @@
+# `qwen-intel-serve` Optimization Plan & Validation Tracker
+
+> **Target platform:** 2× Intel Arc Pro B70 (`bmg-g31`, 32 Xe2 cores / 256 XVEs, 31.89 GiB GDDR6 each, PCIe 5.0 x8 each) + AMD Ryzen 9 9950X (16C/32T AVX-512 BF16, 89 GiB DDR5), oneAPI 2026.0 / oneDNN 3.11.2 / UR Level-Zero V2.  
+> **Primary flagship workload:** `Qwen/Qwen3.8-27B` **BF16** (64L: 48 GDN + 16 full attn, `H=5120`, `I=17408`, `Q=24`, `KV=4`, `hd=256`, `GDN kh=16/vh=48/d=128`, `vocab=248320`, in-checkpoint MTP) with **maximum context preserved & expanded (98K → 188K–262K)**.  
+> **Baseline commit:** `06e3fe1` (`main`).
+
+---
+
+## 1. Executive Summary & Measured Baseline
+
+### Hardware Roofline: Dual Arc Pro B70 vs Dual RTX 5090 (Raw & Handicapped)
+
+`Qwen/Qwen3.8-27B` BF16 requires **48.71 GFLOP/token** (text GEMMs) and streams **51.25 GB/token** of active weights in decode.
+
+| Metric | 2× Arc Pro B70 (Measured) | 2× RTX 5090 (Spec) | B70 / 5090 |
+|---|---:|---:|---:|
+| **BF16 Compute (FP32 accum)** | **304 TF/s sustained** (230W PL2) / **336 TF/s burst** | 419 TF/s | **0.73–0.80×** |
+| **INT8 XMX (`s8×s8→bf16`)** | **602–632 TF/s** (`708 TOPS` raw ESIMD DPAS) | 838 TOPS | **0.75×** |
+| **VRAM Bandwidth (cold GEMV)** | **1,176 GB/s** (`587.6 GB/s`/card) | 3,584 GB/s | **0.33× (3.05× handicap)** |
+| **PCIe Interconnect (AM5)** | **24.8–27.9 GB/s/dir** (PCIe 5.0 x8) | 31.5 (x8) / 63 (x16) | **0.79× (desktop x8)** |
+| **VRAM Capacity** | **63.78 GiB** | 64.0 GiB | **1.00×** |
+| **Plain BF16 Decode Ceiling** | **22.95 tok/s** (22.06 measured zero-glue cap) | 69.9 tok/s (~58.5 @ 84% eff) | **Already 19.2 = 83.7% eff** |
+| **BF16 Prefill Ceiling (`T=2K`)** | **~6,240–6,900 tok/s** (~4,900 realistic floor) | ~8,600 tok/s | **Currently 1,926 = ~31% eff** |
+
+**Core conclusions from the 5-agent audit (`Opus 5.5`, `GPT 6.2 Astra`, `Fable 5.2`, `MAI Code 2`, `Gemini 4 Neon`):**
+
+1. **Plain T=1 BF16 decode (`19.2 tok/s`) is already at handicapped dual-5090 parity** (83.7% of physical bandwidth). Published 150–260 tok/s 2×5090 runs use W4/NVFP4 + FP8 KV + MTP, not plain BF16.
+2. **Speculative decode (`MTP`) has an immediate 3×–3.7× bit-exact win:** B70 GEMM latency is flat from **`T=1` to `T=32`** (`0.304 → 0.311 ms`, +2.3% for 32× tokens). Stock MTP throws this away on full T=1 rejection replays (`40.6 ms/round`), scalar C++ argmax (`0.66 ms/row`), and falling back to slow `gemm_attention` for `T≥2`. A scratch prototype already hit **55–71 tok/s bit-exact** on real coding/reasoning/edit prompts.
+3. **Prefill (`1,926 tok/s` @ 2K; `932 tok/s` avg @ 98K) is at ~31% of compute roofline** because of four specific bottlenecks:
+   - **Full-attention core** (`gemm_attention`): serial 12-head loop + materialized F32 score tables → collapses 97K chunk prefill to `553 tok/s` and pins ~768 MiB/card. **5D-GQA oneDNN Graph SDPA** is **4.8×–5.5× faster** and frees that VRAM.
+   - **Cross-card all-reduce (`298.5 ms` = 27.4% of pp2048)**: synchronous F32 (`4 B/el`) pulls stall compute. Using **disjoint USM buffers + dedicated BCS copy queues (ordinal 1)** eliminates the L0 deadlock and achieves **97.8%–99.9% overlap** with XMX GEMMs (**1,948 → 2,264 tok/s** already verified live on 27B).
+   - **Sequential GDN scan (`275.7 ms` = 25.3% of pp2048)**: `gdn_scan_cols` is token-sequential SIMT. **Chunked WY matrix-form GDN** hits **3.2×** right now (exact split-BF16 error `5.4e-6`) and projects **6×–8×** with block-16/XMX triangular inverse.
+   - **oneDNN `set_deterministic(true)` on `f32`-dst GEMMs + unfused projections/elementwise**: costs **−26.5%** on plain `tag::ba` f32-dst GEMMs (`113 vs 146 TF/s`), recovered via `bf16` dst or `format_tag::any` prepack (+0.2% VRAM).
+4. **Max context (`98K` auto) can reach `188K–210K` in pure BF16 and full `262,144` with BF16 weights:**
+   - Stock already prewarms sealed at **`147,456`**.
+   - The exact **`1.23 GiB` GPU-0 skew** is unsharded Vision (`0.854 GiB` weights + `0.357 GiB` 4096-patch scratch + `10 MiB` features). Text-only mode balances at `6.17 / 6.17 GiB` and already fits **`188,416` sealed**.
+   - Pure BF16 KV at 262K needs `8.0 GiB/card` (exceeds ~6.1 GiB available after 25.05 GiB weights), so reaching **262,144** while keeping BF16 model quality requires either **FP8/Q8_0 KV cache** (`4.0–4.25 GiB/card`) OR **`BF12` 12-bit contiguous-exponent weights** (`−6.75 GiB/card` + `1.24×` decode).
+
+### Baseline Attribution Snapshot (`Qwen/Qwen3.8-27B` BF16, 2× B70)
+
+| Prefill Phase (`T=2048`, `chunk=1024`, ~1,052–1,091 ms) | Time | Share |
+|---|---:|---:|
+| MLP compute (excl. its all-reduce) | 325.1 ms | 29.8% |
+| Cross-card all-reduce (128×: 146.1 attn/GDN + 152.4 MLP) | 298.5 ms | 27.4% |
+| GDN scan (`prep + scan + out_norm`, 48L) | 275.7 ms | 25.3% |
+| GDN + Attn projections | 192.1 ms | 17.6% |
+| Full-attention core (16L; grows to **1,521 ms** per 2K chunk @ 64K!) | 53.7 ms | 4.9% |
+| Final T=1 decode step (`ensure()` split-final-token) | 52.1 ms | 4.8% |
+| GDN conv1d + silu | 25.5 ms | 2.3% |
+
+| Plain Decode Phase (`T=1`, depth 512, 52.1 ms = 19.2 tok/s) | Time | Weight Roofline |
+|---|---:|---:|
+| MLP `gate\|up` + `down` GEMVs | 29.77 ms | 29.13 ms |
+| GDN projections (`qkv\|z`, `β`, `α`, `out`) | 10.70 ms | 9.46 ms |
+| Attn projections + norms/RoPE/cache/gate | 3.64 ms | 2.86 ms |
+| Vocabulary LM head | 2.15 ms | 2.16 ms |
+| RMSNorm + residual add | 1.89 ms | — |
+| Cross-card all-reduce (128×) | 1.77 ms | — |
+| Attention core (16L @ 512; grows to 10.25 ms @ 97K) | 1.26 ms | — |
+| GDN scan + conv | 1.03 ms | — |
+| SwiGLU, embed, logits D2H (0.11), Python (0.03) | 0.51 ms | — |
+
+---
+
+## 2. Verification Protocol & Status Legend
+
+**Legend:**
+- `[ ]` Planned — not started
+- `[~]` In Progress — implemented / partially verified
+- `[x]` **Validated & Landed** — passed correctness, seal, and benchmark gates (record measured delta inline)
+- `[!]` **Invalidated / Rejected** — failed accuracy, stability, or speedup gate (record why inline)
+
+**Mandatory gates for every landed GPU slice:**
+1. **Build:** `source /opt/intel/oneapi/setvars.sh && cmake --build build-gpu --target qwen-gpu qwen-intel-serve -j1`
+2. **CPU & host regression:** `ctest --test-dir build --output-on-failure && /home/muks/torch/bin/python tests/serve_tests.py`
+3. **Strict allocation seal mode 2:** Prewarm + inference must pass with `--seal-allocs 2` (zero post-prewarm device allocations).
+4. **Correctness:** Either bitwise-identical logits/tokens OR refereed against the float64 CPU oracle (`py/diff_gpu_oracle.py` on `0.8B`) plus 27B greedy token agreement & long-context needle retrieval (`tools/longctx.sh`).
+5. **Determinism:** Rerun-vs-rerun bitwise identical.
+6. **Clean GPU discipline:** Serialize GPU jobs, never `kill -9` a 2-GPU process, confirm no leftover `qwen-gpu`/`bench.py` processes before benchmarking.
+
+---
+
+## 3. Master Optimization Checklist
+
+### Phase 1 — Speculative Decode (MTP) & Host Sampler Fixes *(Highest Immediate ROI: 19.2 → 55–71 tok/s bit-exact)*
+
+- [x] **1.1 Fix `top_k=0, top_p<1` host sampler bottleneck (15.8 ms → <0.5 ms)**
+  - **Target:** `serve/sampler.py:93-95`
+  - **Change:** Avoid full 248,320-element stable argsort on CPU when `top_k=0` and `top_p<1` (use threshold / partial partition / device-side top-k candidate pre-filter).
+  - **Gate:** Unit tests in `tests/serve_tests.py` + identical sampling distribution on fixed seeds.
+  - **Result:** ✅ **16.7 → 0.62 ms/token (27×) on LLM-shaped logits, bitwise identical.** `_vocab_nucleus` SIMD-sorts only the *values* (0.4 ms), so the softmax normalizer is summed in the same descending order and every probability and the top-p cut are bit-identical; ids are recovered for just the kept prefix via one packed 64-bit `(value desc, id asc)` key sort (10× faster than a stable argsort, signed-zero ties preserved). 86 new checks in `tests/serve_tests.py` compare candidates, probabilities and seeded draws bitwise against the old full stable argsort (ties, masks, 20K-wide nuclei, the never-reaches-top_p fallback). A nucleus that is genuinely the whole vocabulary still costs ~17 ms (inherent).
+
+- [x] **1.2 Pre-allocate `top2_f32` / add dedicated device-side argmax for draft & verify rows**
+  - **Target:** `src/gpu/sycl_backend.cpp:8504`, `src/gpu/gpu_model.cpp:2196-2206`, `src/gpu/c_api.cpp:62,725`
+  - **Change:** Replace scalar unvectorized C++ `argmax_row` (`662 µs/row`) and unnecessary full 1 MiB/row D2H copies with a pre-allocated (seal-safe!) 2-stage device argmax (`13–22 µs/row`, `44 µs` for 5 rows) for greedy MTP draft + verify; also SIMD-vectorize fallback host `argmax_row` for sampled paths.
+  - **Expected:** **+10–13% MTP tok/s** (`0.24 ms/tok` plain), zero post-seal allocs.
+  - **Result:** ✅ New `Backend::argmax_rows_f32`: one work-group per row reduces packed `(order-preserving value bits, ~index)` u64 keys with an unsigned max — order-independent (deterministic), first-max ties, NaN never wins, no atomics, no partials buffer; keys live in a buffer reserved at load (seal-safe). Every MTP draft step and every greedy verify row (`oracle_spec_draft_greedy`, `oracle_spec_round`, and `spec_stream` whenever the sampler is plain greedy with no grammar) now moves 8 B/row instead of 0.5 MiB/row. Host `argmax_row` vectorized (two `omp simd` passes). The 33-row × 248K host `work_logits` buffer is gone. Measured gain over the logit-row path is only **+1%** (e.g. 57.30 vs 56.58 tok/s) because drafts already take the device argmax on both paths; the prototype's +10–13% was relative to host-argmax drafts.
+
+- [x] **1.3 Scan-only GDN rollback (`rs_replay`) in MTP instead of full T=1 replay**
+  - **Target:** `src/gpu/c_api.cpp:136-152`, `src/gpu/gpu_model.h`, `src/gpu/gpu_model.cpp:1036-1080,1511-1821`
+  - **Change:** During verify (`T=k+1`), capture per-layer GDN conv/scan inputs (`~21.6 MiB/card` preallocated in MTP mode). On partial rejection, restore the GDN snapshot and re-run only conv-shift + `gdn_scan_cols` over the committed prefix (**`1.45 ms`** vs **`52–270 ms`** full T=1 replay).
+  - **Expected:** **+58% (k=4) to +95% (k=8)** on coding/reasoning/code-edit; eliminates the k≥5 and low-acceptance prose cliffs.
+  - **Result:** ✅ Verify blocks write their pre-conv q|k|v, β and α rows straight into per-layer capture buffers (**15.6 MiB/card** on 27B, no extra copies); `GpuModel::rollback_verify(keep)` restores the snapshot and replays conv + scan over the kept rows. `forward_verify_sequential_f32` (the T=1 replay) is deleted. The post-rollback T=1 step is **bitwise equal** to the plain-decode reference on all 4 prompts (`tools/spec_exact.sh` "rollback ok"). Stock → now, real prompts: code 29.8 → **55.5**, reasoning 24.7 → **55.3**, code-edit 40.2 → **68.1**, prose 15.2 → **35.2** tok/s (k=6 vs stock k=4).
+
+- [x] **1.4 Route verify-sized attention (`T=2..17`) through the exact ESIMD decode kernel (per-row loop first)**
+  - **Target:** `src/gpu/sycl_backend.cpp:4473-4493`, `src/gpu/esimd_attn.cpp`
+  - **Change:** Stop falling back to `gemm_attention` for small verify batches `T≤17`. Per-row ESIMD decode makes verify **bitwise identical to sequential T=1** (fixes stock MTP greedy divergence at token 33/80!) and cuts 97K verify `T=5` from **`174.3 → 101.8 ms`** (97K MTP `24.1 → 39.6 tok/s`).
+  - **Gate:** 144/144 bitwise token match vs plain T=1 greedy on coding/reasoning/code-edit/prose at `k=4, 8`; sealed 98K MTP pass.
+  - **Result:** ✅ `GpuModel::attention_decode_rows` runs every verify row (and the MTP commit's rows) through the T=1 decode kernel. **Gate passed:** 4 prompts × k∈{4,8} × 3 entry points (`spec_stream` device argmax, `SpecEngine.round`, host-sampled logit rows) = **144/144 tokens identical** to plain T=1 greedy, every verify row's logits **bitwise** equal to the T=1 logits, seal mode 2 armed; k-sweep 2..10 also 144/144 everywhere. **Sealed 98,304-context MTP** (0.89 / 2.12 GiB free) on a real **91,557-token** prompt: rows/rollback bitwise, 96/96 exact, **32.0 tok/s vs 16.0 plain** (stock: 24.1 at 100% synthetic acceptance).
+
+- [x] **1.5 Audit & bound `dnnl_mm` primitive cache growth on dynamic `S` in attention**
+  - **Target:** `src/gpu/sycl_backend.cpp:1301,1482,1563`
+  - **Change:** Verify whether `gemm_attention` keys oneDNN primitives by unbounded growing context length `S`, leaking host/device memory over long sessions; eliminate via Phase 2 SDPA or bounded bucketed keys.
+  - **Result:** ✅ **Confirmed leak:** both `gemm_attention` GEMMs keyed `dnnl_prims_` by `L = S0 + T` and nothing was ever evicted — measured **~40 KiB host RSS per primitive**, 2 per card per new depth (stock MTP: 4 per round ⇒ ~160 KiB/round; prefill remainder chunk sizes grow it too). Creation is cheap (**0.14–0.52 ms/pair**, first exec = warm exec, no lazy JIT). Fix: `dnnl_prims_` is now an **LRU capped at 1024** (~40 MiB); eviction first drains the owning card's queue so no queued kernel outlives its primitive; `ORACLE_GPU_DNNL_PRIM_CAP` overrides. Validated with cap 3 (evicting on every new depth): 700×248K all-position logits and 24 greedy decode steps **bitwise identical** to the uncapped cache on 2 cards. Verify/commit no longer create per-depth shapes at all (1.4).
+
+- [x] **1.6 Retune default `--draft-k` (`4 → 6–8`) & benchmark MTP across real corpus + 35B-A3B / Q8**
+  - **Target:** `serve/server.py`, `serve/spec.py`, `tools/bench.py`
+  - **Change:** After 1.2–1.4 land, sweep `k=2..10` on coding, reasoning, code-edit, prose, and 98K context; verify whether 27B Q8 / 35B-A3B MTP also turn positive once replay overhead is gone.
+  - **Expected:** **55–71 tok/s bit-exact** on shallow 27B BF16; **30–40 tok/s** at 97K.
+  - **Result:** ✅ **Default `--draft-k` 4 → 6** (server, chat CLI, bench). 27B BF16 k-sweep (tok/s, 144 tokens, all bit-exact):
+
+    | k | code | reasoning | code_edit | prose | mean |
+    |---:|---:|---:|---:|---:|---:|
+    | 2 | 43.8 | 41.3 | 45.5 | 35.7 | 41.6 |
+    | 3 | 48.4 | 49.5 | 54.6 | **37.5** | 47.5 |
+    | 4 | 51.1 | 51.0 | 62.3 | 36.5 | 50.2 |
+    | **6** | 55.5 | **55.3** | 68.1 | 35.2 | **53.5** |
+    | 8 | **57.3** | 53.4 | **69.4** | 31.8 | 53.0 |
+    | 10 | 52.1 | 48.6 | 66.0 | 29.1 | 49.0 |
+
+    Deep: **32.0 tok/s at 91.5K** (k=4, real acceptance 0.74; plain 16.0). **27B Q8 MTP now positive on high-acceptance text** (stock −27%): code 29.8 → 32.7 (k=2), code-edit 29.8 → 36.9 (k=4), prose −6% at best — its T<8 q8 GEMV cost grows with T, so Q8 stays plain by default (next lever: multi-row q8 verify GEMV). **35B-A3B: not measurable here** — the cached snapshot is `Qwen4-35B-A3B` (`qwen4_moe`, tiktoken tokenizer), which `src/config.cpp` does not load. Adaptive k would add ~2–6% (prose best at k=3, code-edit at k=8). `--mtp-exact` help text corrected: the default oneDNN verify is the bitwise one now.
+
+- [x] **1.7 (found in review) Abandoned speculative round wedged follow-up turns** *(pre-existing, same transaction code)*
+  - **Problem:** `spec_stream` yields tokens between verify and commit. A client disconnect there left the verify block in the caches; the next turn appended at the stale head and failed `"MTP prefill is not aligned with the backbone cache"` — permanently for that conversation (the error text bypasses the full-prefill retry). Reproduced on 0.8B.
+  - **Fix:** `oracle_spec_reprefill` rewinds an uncommitted verify (`restore_snapshot`), `restore_snapshot` also drops speculative MTP rows, and `forward_logits_f32` discards a half-drafted chain — cheap (snapshot copy), no re-prefill.
+  - **Result:** ✅ `tools/spec_exact.sh` "abandon" check: after an uncommitted verify **and** after a half-drafted Leviathan chain, the next turn's logits are **bitwise** those of a clean run (0.8B, 9B and 27B).
+  - **Scope note on 1.4:** verify is bitwise vs T=1 decode where T=1 projections also run on oneDNN (hidden ≥ 4096 — verified on 27B and **9B**: rows/rollback/abandon bitwise, 96/96 exact; 9B MTP code 55 → 155 tok/s at k=6). 0.8B/2B keep their faster hand split-GEMV decode, so their verify rows agree only within the oneDNN band (stock MTP was not bitwise there either). Follow-up if wanted: route those projections through the hand tiled kernels in verify.
+
+---
+
+### Phase 2 — Long-Context Prefill & Free VRAM (`5D-GQA oneDNN Graph SDPA`) *(4.8×–5.5× Attention + −768 MiB/card)*
+
+- [ ] **2.1 Implement 5D-GQA oneDNN Graph FlashAttention-2 (`micro_sdpa`) for prefill**
+  - **Target:** `src/gpu/sycl_backend.cpp:1372-1571`, `CMakeLists.txt` (link `dnnl_graph` / verify symbols in `libdnnl.so.3`)
+  - **Change:** Map existing zero-copy `[T, 12, 256]` Q and `[S, 2, 256]` K/V buffers as 5D-GQA `[1, 2, 6, T, 256] × [1, 2, 1, S, 256]` into a single compiled oneDNN Graph SDPA partition. For chunked prefill at depth `S0 > 0`, split into unmasked prefix `[0, S0)` + causal suffix `[S0, S0+T)` with `SoftMax keep_stats=true` and fuse outputs in one small online-LSE merge kernel.
+  - **Expected:**
+    - `T=1024 @ S=1K`: `0.72 → 0.13 ms/L` (**5.5×**)
+    - `T=1024 @ S=98K`: `70.1 → 13.6 ms/L` (**5.15×**)
+    - `T=2048 @ S=64K` (16L): **`1,521 → 319 ms`** (**4.77×**, saves 1.20 s/chunk!)
+    - 98K full ingest: `105 s → ~59 s` (`932 → ~1,670 tok/s`) from SDPA alone.
+  - **Gate:** Max diff ≤ `2e-3` (1 BF16 ULP) vs f64 oracle; 4/4 needles recovered on 98K `tools/longctx.sh` under seal mode 2.
+  - **Result:** _TBD_
+
+- [ ] **2.2 Reclaim `gemm_attention` scratch reservations (`gsc_`, `gpr_`, `scores_scratch_`)**
+  - **Target:** `src/gpu/sycl_backend.cpp:1459,6805-6831,8730-8792`
+  - **Change:** Once 5D-GQA Graph SDPA handles prefill and ESIMD handles decode/verify, drop the `128 + 64 + 256 = 448 MiB` (up to `768 MiB`) per-card pre-reserved score/prob surfaces on Qwen paths (keep lazy fallback only if `--no-flash-prefill`).
+  - **Expected:** **+448–768 MiB/card VRAM freed** (+14K–24K BF16 context tokens!).
+  - **Result:** _TBD_
+
+---
+
+### Phase 3 — Dual-B70 Interconnect & Compute-Copy Overlap *(−147 ms to −280 ms on pp2048)*
+
+- [ ] **3.1 Fix `ORACLE_GPU_ALLREDUCE=bf16` selector bug & switch collectives to 4 strictly disjoint USM allocations + dedicated BCS copy queues (ordinal 1)**
+  - **Target:** `src/gpu/sycl_backend.cpp:4846-4993`
+  - **Change:**
+    - Wire `bf16` selector at `:4923-4933`.
+    - Create dedicated Level-Zero BCS copy-only command lists/queues (ordinal 1, index 0) per card, separate from the CCS compute/oneDNN queues.
+    - Replace overlapping same-USM bidirectional P2P copies with 4 strictly disjoint USM allocations (`src0/1`, `rcv0/1`) and clean producer/copy fencing (never dual host-thread queue drains).
+    - Keep stock low-latency path for `T=1` decode (`9.9 µs` warm); route prefill `T>1` through BCS.
+  - **Expected:** Deadlock-free **exact F32 reduce-scatter + BF16 all-gather** (`1,051 → 987 ms`, bitwise stock) AND **BF16 partial exchange** (`1,051 → 927–939 ms`, 64/64 argmax match).
+  - **Gate:** Stress test ≥50 consecutive 27B pp2048 iterations + `tools/longctx.sh` with zero hangs/resets; f64 oracle check on BF16 mode.
+  - **Result:** _TBD_
+
+- [ ] **3.2 Implement 2-Tile / 2-Microbatch Async TP Overlap (BCS P2P copy concurrent with CCS XMX GEMM)**
+  - **Target:** `src/gpu/gpu_model.cpp:1665-1667,1741-1749,1808-1812`, `src/gpu/sycl_backend.cpp`
+  - **Change:** Split row-parallel output projections (and optionally full `T=2048` into 2×`T=1024` microbatches so activations fit inside B70's measured `24 MiB @ 3,597 GB/s` L2 cache!) into disjoint halves A/B: while BCS pulls tile A over PCIe, CCS executes tile B's oneDNN GEMM (97.8%–99.9% overlap proven!). Support both bitwise-exact F32 and direct-BF16 GEMM dst modes.
+  - **Expected:** Live 27B pp2048 **`1,051 → ~905 ms` (row-tile overlap, already verified)** and up to **`~770–800 ms` (−250–280 ms)** with full 2-microbatch pipelining. Decode untouched (`52.1 ms`).
+  - **Gate:** Bitwise parity between overlapped and serial tiled schedules; f64 oracle check if BF16 dst enabled.
+  - **Result:** _TBD_
+
+---
+
+### Phase 4 — Chunked Matrix-Form (WY) Gated DeltaNet Prefill *(3.2×–7× GDN Prefill: 276 ms → 35–85 ms)*
+
+- [ ] **4.1 Quick win on sequential `gdn_scan_cols`: hoist gate math + `SG=16, CPW=8`**
+  - **Target:** `src/gpu/sycl_backend.cpp:5813-5942`
+  - **Change:** Hoist `beta`/`decay` `exp`/`softplus` transcendentals out of the 4096-lane inner loop into `gdn_prep_qk` (or per-head buffer) and run SIMD16 (`CPW=8`) under auto-large-GRF.
+  - **Expected:** **−25% sequential scan** (`202 → 151 ms` @ T=2K; T=1 decode `−22%` per scan). Useful both immediately and as the `T<32` / decode kernel.
+  - **Gate:** f64 oracle check on 0.8B; chunk-invariance test; rerun determinism.
+  - **Result:** _TBD_
+
+- [ ] **4.2 Implement Chunked WY-Form Gated DeltaNet Prefill (`C=32` split-BF16 or `C=64` XMX)**
+  - **Target:** `src/gpu/sycl_backend.cpp`, `src/gpu/gpu_model.cpp` (pre-allocated ~64–100 MiB scratch)
+  - **Change:** Port the chunkwise WY matrix-form delta rule (modeled on `llama.cpp` CUDA `gated-delta-net-mma.cu` / `vllm` FLA + Opus/Neon B70 prototypes):
+    - Use **3-term hi/lo split-BF16 XMX** (Opus: `5.4e-6` output / `6.0e-6` state error vs f64 — avoids plain BF16's `3.3e-3` state drift into decode!) OR fp32-accumulated XMX with block-16 triangular inverse.
+    - Fuse conv + L2-norm + gate prep where clean; keep persistent inter-chunk recurrence kernel to avoid 18 µs/launch oneDNN overhead.
+    - Preserve `ORACLE_GPU_GDN_TIER` selector so tier 2 stays available for A/B & correctness refereeing.
+  - **Expected:** 48L GDN prefill @ T=2048: **`276 ms → ~75–85 ms` (v1, 3.25×)** → **`~35–45 ms` (v2 w/ block-16 inv, ~6–7×)**.
+  - **Gate:** Max state & output error ≤ `1e-5` vs f64 reference; 0.8B oracle diff; 27B 98K retrieval pass under seal mode 2.
+  - **Result:** _TBD_
+
+---
+
+### Phase 5 — Max Context Expansion: Crown Jewel (`98K → 188K–210K` Pure BF16 → `262,144` Full Window)
+
+- [ ] **5.1 Add `--no-vision` / text-only engine mode (+1.22 GiB on GPU 0 → 188K+ pure BF16)**
+  - **Target:** `src/gpu/gpu_model.cpp:293-296,975-981`, `src/gpu/vision_model.cpp:80-148`, `serve/engine.py:46-116`, `serve/server.py`
+  - **Change:** Add an explicit `load_vision=False` / `--no-vision` toggle (and/or lazy/host-offloaded vision weights) so text-only deployments do not load 0.854 GiB vision weights + 0.357 GiB patch scratch + 10 MiB feature buffer onto card 0. Reject media cleanly with capability error when disabled.
+  - **Expected:** Balances GPU 0/1 perfectly (`6.17 / 6.17 GiB` @ 4K) and immediately raises sealed pure-BF16 max context from **`147,456 → 188,416` tokens** (+40K tokens!).
+  - **Gate:** Sealed prewarm + `tools/longctx.sh` retrieval test at ≥180K tokens.
+  - **Result:** _TBD_
+
+- [ ] **5.2 Reclaim wasted static VRAM & fix `auto_max_seq` planner**
+  - **Target:** `src/gpu/gpu_model.h:183`, `src/gpu/gpu_model.cpp:833-1000`, `serve/chatlib.py:90-153`
+  - **Change:**
+    - Delete dead `red2_f32` (`20 MiB/card`, allocated at `gpu_model.cpp:922`, never referenced).
+    - Allocate GDN snapshot buffers (`73.4 MiB/card`) **only** when MTP/rollback is enabled.
+    - Store RoPE tables in BF16 or compute on-the-fly (`~32 MiB/card` at 262K).
+    - Update `serve/chatlib.py` `auto_max_seq` to account for `--no-vision`, SDPA scratch savings, and KV precision instead of hardcoded 0.75 GiB skew / 320 MiB chunk fudge factors.
+  - **Expected:** Combined with Phase 2.2 SDPA scratch reclamation, reaches **`~205K–210K` pure BF16** (text-only) or **`~165K–170K`** with vision!
+  - **Result:** _TBD_
+
+- [ ] **5.3 Implement KV-cache-only quantization (`--kv-cache fp8` / `q8_0`) while keeping 100% BF16 weights**
+  - **Target:** `src/gpu/gpu_model.cpp:833-877`, `src/gpu/esimd_attn.cpp`, `src/gpu/sycl_backend.cpp`
+  - **Change:** Quantize ONLY the 16 full-attention layers' K/V cache (per-head or per-block FP8 E4M3 = `16,384 B/tok/card` or Q8_0 = `17,408 B/tok/card` vs `32,768 B/tok/card` BF16). Keep all model weights, GDN states, and GEMMs 100% BF16/F32. Update ESIMD decode & SDPA prefill paths to read quantized KV (which also cuts 98K–262K decode KV bandwidth in half!).
+  - **Expected:** Shrinks 262,144 KV from **`8.0 → 4.0 GiB/card`**, unlocking the **full 262,144 native context window on 2× B70 WITH vision AND MTP** (and boosting deep-context decode speed!).
+  - **Gate:** Perplexity / logit drift vs BF16 KV on 0.8B & 27B; full **262,144-token** sealed ingest + 4/4 needle retrieval via `tools/longctx.sh`.
+  - **Result:** _TBD_
+
+---
+
+### Phase 6 — Compiler, oneDNN, Vectorization & Plain Decode Polish *(+10–20% Prefill & Plain Decode 19.2 → 20.0–20.6 tok/s)*
+
+- [ ] **6.1 Fix IGC AOT flags & `volatile double` scratch spills**
+  - **Target:** `CMakeLists.txt:57-63`, `src/gpu/sycl_backend.cpp:95-106`
+  - **Change:**
+    - Add `-options -ze-intel-enable-auto-large-GRF-mode` to `GPU_AOT_LINK` (eliminates `fused_attention`'s 1,216 B spill and WY-GDN spills with zero occupancy regression on `gdn_scan_cols`).
+    - Remove conflicting `-ffp-model=precise` alongside `-ffp-contract=off`.
+    - Replace `volatile double` barriers in `cr_div_f32`/`cr_rn_f32` (causing 256–512 B/thread GDDR6 private-stack allocations in 9 kernels) with register-only IEEE rounding intrinsics / `fma` control verified against `fmath-test`.
+  - **Gate:** Inspect ZEBin `.ze_info` (verify zero unexpected spills/private_size), pass `fmath-test` + f64 oracle.
+  - **Result:** _TBD_
+
+- [ ] **6.2 Recover oneDNN `det=1` f32-dst penalty (`−26.5%`) & enable SwiGLU post-op fusion**
+  - **Target:** `src/gpu/sycl_backend.cpp:1294-1335`, `src/gpu/gpu_model.cpp`
+  - **Change:**
+    - Use `bf16` dst where downstream consumes BF16 (`145.7 vs 113.4 TF/s`, `+28.5%` with `det=1` intact) and/or pre-pack BF16 weights with `format_tag::any` (`149.0 TF/s`, `+31.3%` with `det=1` intact, only `+0.2%` VRAM!). Verify T=1 GEMV speed isn't hurt by `format_tag::any` (benchmark both T=1 and T=1024!).
+    - Fuse `eltwise_swish + binary_mul` (SwiGLU) as a oneDNN post-op on MLP up/gate prefill (`1.311 ms` fused vs `1.398 ms` bare GEMM + eliminates 64L `swiglu` launch = `−17 ms` & `6.8 GB` DRAM traffic).
+  - **Gate:** Verify T=1 decode does not regress; rerun determinism + f64 oracle check.
+  - **Result:** _TBD_
+
+- [ ] **6.3 Fuse small projections for prefill & decode (`β|α` into `qkv|z`, `k,v` into `q|gate`)**
+  - **Target:** `src/gpu/gpu_model.cpp`, weight loader in `src/gpu/gpu_model.cpp`
+  - **Change:** Pack `q|gate|k|v` (`N=7168`) and `qkv|z|β|α` into contiguous weight tensors at load time so both prefill (one GEMM instead of 4; `0.565 vs 0.718 ms`, saves ~19 ms/2K) and T=1 decode (eliminates ~8.5 µs per tiny `β`/`α`/`k`/`v` GEMV, saves **~1.0 ms/tok**) execute in single calls.
+  - **Expected:** **−19 ms** on pp2048, **−1.0 ms/tok** on plain T=1 decode (`19.2 → ~19.6 tok/s`).
+  - **Result:** _TBD_
+
+- [ ] **6.4 Vectorize elementwise & norm kernels (`float4`/`bfloat16x8`, SIMD16) + fuse decode glue**
+  - **Target:** `src/gpu/sycl_backend.cpp:1854-1890` and elementwise kernels
+  - **Change:**
+    - Vectorize `add_bf16`, `round_to_bf16`, `swiglu`, `rmsnorm` (`uint4` + SIMD16 `sg_reduce`), and `gdn_out_norm` (1 SIMD16 sg/row, zero SLM/barriers) → `~400 → ~540 GB/s` (**−37 ms** @ pp2048).
+    - Fuse T=1 decode `reduce + round + residual + RMSNorm` into 2 subgroup kernels (**−0.52 ms/tok** measured), fuse GDN conv+shift (`~−0.2 ms/tok`), and fuse attn q/k-norm+RoPE+scale+cache write (`~−0.2 ms/tok`).
+  - **Expected:** Plain T=1 decode reaches **~20.0–20.4 tok/s** (`52.1 → ~49–50 ms/tok`); pp2048 saves another **~37 ms**.
+  - **Gate:** Re-referee RMSNorm summation order against f64 oracle (`py/diff_gpu_oracle.py`).
+  - **Result:** _TBD_
+
+---
+
+### Phase 7 — Advanced & Out-of-the-Box Breakthroughs *(Pushing Past Dual-5090 Plain BF16)*
+
+- [ ] **7.1 Multi-query ESIMD decode-attention kernel (`T=2..17` queries sharing 1 K/V pass)**
+  - **Target:** `src/gpu/esimd_attn.cpp`
+  - **Change:** Generalize the exact Qwen GQA4/GQA6 ESIMD decode kernel so all `T` verify rows (and `mtp_commit_rows`) share **one** K/V scan per KV head instead of looping per row.
+  - **Expected:** Cuts 97K verify `T=5..9` from **`101.8–142.7 ms → ~65–70 ms`** and MTP commit `8.9 → ~2.5 ms` → **54–68 tok/s speculative decode even at 98K context!**
+  - **Result:** _TBD_
+
+- [ ] **7.2 Frequency-ranked, context-augmented shortlist draft LM head (`~32K` rows)**
+  - **Target:** `src/gpu/gpu_model.cpp`, `serve/spec.py`
+  - **Change:** Build a frequency-ranked top-32K vocabulary subset (augmented with prompt tokens) for the MTP draft step only (`+168 MiB/card`, verify still uses full 248K head so output remains **100% lossless**). *(Do NOT use raw ID prefix `<65536` — already measured at −14% acceptance.)*
+  - **Expected:** Cuts draft step `3.3 → ~1.4 ms` → **+15–25% MTP throughput** (`~80–90 tok/s` shallow code; `~64–68 tok/s` at 98K).
+  - **Result:** _TBD_
+
+- [ ] **7.3 Ryzen 9 9950X Prompt-Lookup (N-gram / Suffix) + Tree-MTP (`T=16–32` plateau)**
+  - **Target:** `serve/spec.py`, `src/gpu/gpu_model.cpp`
+  - **Change:**
+    - Host-only 4-gram/suffix-tree matcher on 9950X (measured `0.53 ms` build / `5 ns` lookup on 98K tokens) proposes free drafts ahead of MTP (**+8–14%** on code-edit, huge on copy/refactor workloads).
+    - Tree/comb verification (`T=16–32` nodes filling B70's +2.3% flat GEMM plateau) with tree-aware attention mask, RoPE, conv, and GDN scan; optional sliding 4K–8K MTP KV cache (`~128 MiB`) to keep MTP tiny at 262K.
+  - **Expected:** **80–100+ tok/s lossless BF16 decode** on code/edit/agentic workloads.
+  - **Result:** _TBD_
+
+- [ ] **7.4 Experiment: `BF12` (12-bit Contiguous-Exponent BF16) Weight Storage & Custom GEMV**
+  - **Target:** Experimental weight tier (`--bf12`), `src/gpu/sycl_backend.cpp`
+  - **Change:** Real `Qwen3.8-27B` BF16 exponents have only `2.55 bits` of entropy. Pack weights on load as `1 B` sign+mantissa + `0.5 B` 4-bit exponent offset (`e4 = exp - (E_max - 14)`, 5 ALU ops, zero LUT/Huffman; measured **99.89–99.96% bit-exact**, `relL2 = 5.4e-6..2.7e-5`).
+  - **Expected:** Measured **`1.24×` faster cold GEMV than oneDNN BF16** (`0.243 vs 0.301 ms` → `734 GB/s` effective → **~24 tok/s plain decode**) AND frees **`6.75 GiB/card`** (fits **full 262,144 pure-BF16 KV + vision + MTP** without quantizing KV!).
+  - **Gate:** Full f64 oracle + 27B perplexity/MMLU/needle check; measure prefill dequant-to-XMX overhead so prefill does not regress.
+  - **Result:** _TBD_
+
+- [ ] **7.5 Experiment: On-the-Fly BF16→INT8 (`s8×s8→bf16`) XMX Prefill Tier (`T≥2048`)**
+  - **Target:** Experimental prefill tier (`ORACLE_GPU_PREFILL_INT8=1`), `src/gpu/sycl_backend.cpp`
+  - **Change:** Keep BF16 weights on disk/VRAM (zero permanent VRAM cost); dynamically quantize activations (`0.053 ms`) and weights (`0.254 ms`, amortized across 2×2048 chunks) into scratch and run oneDNN `s8×s8→bf16` at **`301–316 TF/s`/card (`~625 TF/s` dual-card)**!
+  - **Expected:** **1.4×–1.9× faster prefill GEMMs** (`pp2048` into the **5,500–7,000 tok/s** range, rivaling dual RTX 5090!).
+  - **Gate:** Strict quality gate — measure exact logit diff, perplexity, MTP acceptance, and 98K needle accuracy on real `Qwen3.8-27B` activations (prototype measured `0.9990–0.9994` cosine sim on shard-1 with 1% 8× outliers; must confirm multi-layer accumulation across 64 layers!).
+  - **Result:** _TBD_
+
+- [ ] **7.6 Experiment: Zero-Copy PCIe 5.0 DDR5 KV Spill (Ryzen 9950X 89 GiB RAM)**
+  - **Target:** Optional ultra-long-context / multi-session KV tier
+  - **Change:** Leverage measured **`28.69 GB/s`/card (`57.4 GB/s` dual-card)** direct GPU-kernel reads from pinned Host USM (`float4`) to spill cold KV pages beyond VRAM capacity without blocking H2D copies.
+  - **Result:** _TBD_
+
+---
+
+## 4. Already Invalidated / Dead Ends *(Do Not Re-Investigate)*
+
+Recorded from direct B70 benchmarks during this investigation so future sessions skip them:
+
+- [!] **Simultaneous bidirectional peer-pointer kernel reads** — Confirmed hardware/driver `DEVICE_LOST` at `≥0.16 MiB` (standalone reproducer; one-way peer reads work, bidirectional does not).
+- [!] **Dual host-thread queue drains for `scatter` all-reduce** — Triggered GuC timeout + GT0 GPU reset (`DEVICE_LOST` on `08:00.0`). Use single-thread producer/BCS copy fencing instead.
+- [!] **SYCL Command Graph (`command_graph`) replay for T=1 decode** — Works on B70, but saves only **`0.19 ms/tok` (0.4%)** because host submission (`8.5 ms`) is already 100% hidden inside the `52 ms` token and trivial kernels cost only `1.29 µs`. Legacy L0 adapter graph replay is slower.
+- [!] **Padding decode 10/20 KiB P2P copies to 64 KiB** — The 4.7–5.9 ms anomaly was cold first-touch allocation/init only; warm steady-state 10/20 KiB pulls are **`8.5–9.9 µs`**.
+- [!] **Blanket `-ze-opt-large-register-file`** — Regresses `gdn_scan_cols` by **−48%** (`4.206 → 6.221 ms`) by halving threads/XVE (`8→4`). Use **`-ze-intel-enable-auto-large-GRF-mode`** instead.
+- [!] **FP8 (`f8_e4m3`/`f8_e5m2`) compute GEMMs on Xe2** — Software-emulated on B70 (`73.9 / 87.8 TF/s`, ~2× slower than BF16). *(Weight-only `bf16×f8` works at full BF16 XMX speed and 1.93× decode BW, and FP8 KV cache works.)*
+- [!] **oneDNN `accum_mode::f16` / `relaxed`** — `f16` falls back to `ocl:ref:any` (`0.14 TF/s`); `relaxed`/`any` gave zero speedup (`134.8 TF/s`).
+- [!] **Pipeline Parallelism (`PP=2`, 32L/32L split)** — Measured live on 27B: best microbatch (`512`) saved only 71 ms on pp2048 (`981 ms`) while crippling decode from **`52.1 → 95.4 ms/tok`** (`10.5 tok/s`).
+- [!] **Replicating full-attention layers across both cards** — Measured live on 27B: regressed BOTH prefill (`1,051 → 1,101 ms`) and decode (`52.1 → 55.2 ms`).
+- [!] **Fusing MLP `gate` + `up` into one wide GEMM at prefill `T=2048`** — Measured slower (`2.646 ms` vs `2 × 1.252 = 2.504 ms`). Keep separate (and fuse SwiGLU post-op instead).
+- [!] **Separate 0.8B draft model (`classic_spec.py`) at 98K context** — Needs ~2.9 GiB (won't fit alongside 27B at 98K) and its T=1 step (`3.57 ms`) is slower than the in-checkpoint MTP step (`3.31 ms`).
+- [!] **Naive low-ID prefix (`<65,536`) shortlist draft head** — Token ID is not frequency-ranked; acceptance dropped `−14%` (net `−3%` to `−5%` slower). Must use a true frequency-ranked shortlist.
+- [!] **Plain BF16 (non-split) WY-GDN recurrence** — Introduces `3.3e-3` state error that propagates into decode. Use 3-term hi/lo split-BF16 (`5.4e-6`) or FP32-accumulated recurrence.
+
+---
+
+## 5. Target Milestone Scorecard (`Qwen/Qwen3.8-27B` BF16, 2× Arc Pro B70)
+
+Update **Actual** as phases are checked off:
+
+| Metric | Baseline (`06e3fe1`) | Pure-BF16 Target (Phases 1–6) | Stretch Target (+Phase 7) | Actual (Validated) |
+|---|---:|---:|---:|---:|
+| **Prefill `T=2048`** | `1,926 tok/s` (`1.06 s`) | **`3,800–4,400 tok/s`** | **`5,500–7,000 tok/s`** (INT8 XMX) | _pending_ |
+| **Prefill `98K` real ingest** | `932 tok/s` (`105 s`) | **`2,500–2,900 tok/s`** (`34–39 s`) | **`3,500+ tok/s`** (`<28 s`) | _pending_ |
+| **Plain `T=1` decode (`512`/`2K`)** | `19.2 tok/s` (`52.1 ms`) | **`20.0–20.6 tok/s`** | **`~24 tok/s`** (`BF12`) | _pending_ |
+| **Speculative decode (code/edit, shallow)** | `33–40 tok/s` (divergent) | **`55–71 tok/s` (bit-exact)** | **`80–100+ tok/s`** (shortlist+tree) | **`55.5` code / `55.3` reasoning / `68.1` edit / `35.2` prose, bit-exact (k=6, Ph 1)** |
+| **Speculative decode (`98K` context)** | `24.1 tok/s` (synth) | **`35–40 tok/s`** (Ph 1) | **`55–68 tok/s`** (7.1+7.2) | **`32.0 tok/s` @ 91.5K real prompt, bit-exact (Ph 1)** |
+| **Max Context (2× 32 GiB, sealed)** | `98K` auto (`147K` max) | **`188K–210K` pure BF16** | **`262,144`** (FP8 KV or `BF12`) | _pending_ |
