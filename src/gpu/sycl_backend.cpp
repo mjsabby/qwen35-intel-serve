@@ -3492,6 +3492,187 @@ kernel void flash_partial(
         }
     }
 
+    // Exact Qwen decode tier: keys per stable-softmax PV partial. GQA4 benefits
+    // from extra split parallelism through the shallow/mid band, then from
+    // fewer partials once combine traffic dominates: 512 keys wins through
+    // ~24K, 1024 at 32K/49K, 2048 at 64K. Preserve the already-qualified
+    // 1024-key schedule for GQA6. ORACLE_QWEN_PV_CHUNK pins it.
+    static int qwen_pv_chunk(int64_t M, int G)
+    {
+        static const int pv_chunk_override = [] {
+            const char *e = std::getenv("ORACLE_QWEN_PV_CHUNK");
+            const int v = e ? std::atoi(e) : 1024;
+            return e && (v == 512 || v == 1024 || v == 2048) ? v : -1;
+        }();
+        return pv_chunk_override > 0 ? pv_chunk_override
+                                     : (G == 4 ? (M < 32768 ? 512 : (M < 65536 ? 1024 : 2048)) : 1024);
+    }
+
+    static int qwen_pv_lanes()
+    {
+        static const int lanes = [] {
+            const char *e = std::getenv("ORACLE_QWEN_PV_LANES");
+            return e && std::atoi(e) == 4 ? 4 : 2;
+        }();
+        return lanes;
+    }
+
+    // GQA4 crosses the generic kernel near 96 keys. The direct
+    // BF16-input/f64-output component oracle qualifies both geometries at
+    // that boundary and through every production PV template.
+    static int64_t qwen_esimd_min_m()
+    {
+        static const int64_t m = [] {
+            const char *e = std::getenv("ORACLE_QWEN_ESIMD_MIN_M");
+            return e ? std::max<int64_t>(1, std::strtoll(e, nullptr, 10)) : int64_t{96};
+        }();
+        return m;
+    }
+
+    // Most PV partials any decode row up to max_seq keys can need: the chunk
+    // is piecewise constant in M, so the bound sits at a segment's end.
+    static int64_t qwen_pv_splits_bound(int64_t max_seq, int G)
+    {
+        int64_t most = 1;
+        for (const int64_t m : {std::min<int64_t>(max_seq, 32767), std::min<int64_t>(max_seq, 65535), max_seq})
+        {
+            const int64_t c = qwen_pv_chunk(m, G);
+            most = std::max(most, (m + c - 1) / c);
+        }
+        return most;
+    }
+
+    // Whether a T == 1 decode row of this geometry takes the exact Qwen ESIMD
+    // tier (attn_dispatch's predicate for a global layer: no window, linear
+    // cache; the tier also starts at qwen_esimd_min_m() keys).
+    bool qwen_esimd_tier(int64_t n, int64_t kh, int64_t H) const
+    {
+        static const bool no_qwen_esimd = std::getenv("ORACLE_GPU_NO_QWEN_ESIMD") != nullptr;
+        const int64_t G = kh > 0 ? n / kh : 0;
+        return !no_qwen_esimd && (flash_decode_ == 8 || flash_decode_ == 9) && (G == 4 || G == 6) && H == 256 &&
+               n == kh * G && std::getenv("ORACLE_GPU_FORCE_FLASH") == nullptr;
+    }
+
+    // Whether attention_rows batches rows of this geometry.
+    bool qwen_rows_tier(int64_t n, int64_t kh, int64_t H) const
+    {
+        return attn_rows_cap_ > 1 && qwen_esimd_tier(n, kh, H);
+    }
+
+    // Decode attention for a block of T query rows: row t is the decode query
+    // of position S0 + t against keys [0, S0 + t] -- bitwise what T separate
+    // T == 1 attention() calls compute (speculative verify rows, MTP commit
+    // rows). Rows the exact Qwen ESIMD tier would take run as one multi-row
+    // launch per phase, so each K/V tile comes from DRAM once for the whole
+    // block instead of once per row; any other row takes the single-row
+    // dispatch. ORACLE_GPU_ATTN_ROWS=1 forces the per-row loop.
+    void attention_rows(int dev, const Buf &q, const Buf &k, const Buf &v, const Buf &out, int64_t T, int64_t S0,
+                        int n, int kh, int H) override
+    {
+        const int64_t row_elems = static_cast<int64_t>(n) * H;
+        const int64_t row_bytes = row_elems * static_cast<int64_t>(sizeof(bf16));
+        const int G = kh > 0 ? n / kh : 0;
+        const bool tier = T > 1 && qwen_rows_tier(n, kh, H);
+        int64_t t = 0;
+        while (t < T)
+        {
+            const int64_t M0 = S0 + t + 1;
+            int64_t rows = tier && M0 >= qwen_esimd_min_m() ? std::min<int64_t>(T - t, attn_rows_cap_) : 1;
+            while (rows > 1 && qwen_pv_chunk(M0 + rows - 1, G) != qwen_pv_chunk(M0, G))
+            {
+                --rows; // keep one PV chunk per launch; the rest go next
+            }
+            if (rows < 2)
+            {
+                attention(dev, view(q, t * row_bytes), k, v, view(out, t * row_bytes), 1, S0 + t, S0 + t + 1, n, kh,
+                          H, 0, 0);
+                ++t;
+                continue;
+            }
+            submit_qwen_esimd_rows(dev, as_bf16(q) + t * row_elems, as_bf16(k), as_bf16(v),
+                                   as_bf16m(out) + t * row_elems, M0, static_cast<int>(rows), n, G, kh, H);
+            t += rows;
+        }
+    }
+
+    void submit_qwen_esimd_rows(int dev, const bf16 *Q, const bf16 *K, const bf16 *V, bf16 *Out, int64_t M0,
+                                int rows, int n, int G, int kh, int H)
+    {
+        constexpr int kScoreTile = 64;
+        const int chunk = qwen_pv_chunk(M0, G);
+        const int64_t m_max = M0 + rows - 1;
+        const int64_t kt_max = (m_max + kScoreTile - 1) / kScoreTile;
+        const int ns_max = static_cast<int>((m_max + chunk - 1) / chunk);
+        const int64_t stride = H + 2;
+        ensure_scores(dev, static_cast<int64_t>(rows) * n * m_max);
+        ensure_flash_part(dev, static_cast<int64_t>(rows) * n * (ns_max * stride + kt_max));
+        float *Sg = as_f32m(scores_scratch_[static_cast<size_t>(dev)]);
+        float *P = as_f32m(flash_part_[static_cast<size_t>(dev)]);
+        float *TM = P + static_cast<int64_t>(rows) * n * ns_max * stride;
+
+        esimd::QwenGqaRowsParams p{};
+        p.q = Q;
+        p.K = K;
+        p.V = V;
+        p.probs = Sg;
+        p.tile_max = TM;
+        p.partials = P;
+        p.M0 = M0;
+        p.rows = rows;
+        p.stride = stride;
+        p.G = G;
+        p.kh = kh;
+        p.tiles_per_split = chunk / kScoreTile;
+        p.local_lanes = qwen_pv_lanes();
+        esimd::qwen_gqa_scores_rows(qs_[static_cast<size_t>(dev)], p);
+        esimd::qwen_gqa_pv_rows(qs_[static_cast<size_t>(dev)], p);
+
+        // The single-row combine (submit_flash_decode_qwen_esimd) once per
+        // (row, head), over that row's own partial count.
+        const float *Pc = P;
+        const int nsm = ns_max;
+        const int64_t strd = stride;
+        const int64_t first = M0;
+        const int chk = chunk;
+        qs_[dev].submit([&](sycl::handler &h) {
+            sycl::local_accessor<float, 1> w(512, h);
+            h.parallel_for(
+                sycl::nd_range<1>(static_cast<int64_t>(rows) * n * kWG, kWG), [=](sycl::nd_item<1> it) {
+                    const int64_t rh = it.get_group(0);
+                    const int64_t r = rh / n;
+                    const int hd = static_cast<int>(rh % n);
+                    const int tid = static_cast<int>(it.get_local_id(0));
+                    const int nsp = static_cast<int>((first + r + chk - 1) / chk);
+                    const float *base = Pc + (r * n + hd) * nsm * strd;
+                    float mg = -3.4e38f;
+                    for (int s = 0; s < nsp; ++s)
+                    {
+                        mg = sycl::fmax(mg, base[s * strd + H]);
+                    }
+                    for (int s = tid; s < nsp; s += kWG)
+                    {
+                        w[s] = sycl::exp(base[s * strd + H] - mg);
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    float den = 0.0f;
+                    for (int s = 0; s < nsp; ++s)
+                    {
+                        den += w[s] * base[s * strd + H + 1];
+                    }
+                    bf16 *orow = Out + (r * n + hd) * H;
+                    for (int d = tid; d < H; d += kWG)
+                    {
+                        float a = 0.0f;
+                        for (int s = 0; s < nsp; ++s)
+                        {
+                            a = sycl::fma(w[s], base[s * strd + d], a);
+                        }
+                        orow[d] = bf16(a / den);
+                    }
+                });
+        });
+    }
+
     // Qwen dense exact per-card full-attention shapes. Intel's page-attention
     // schedule is the useful part here, not its FP16 paged cache: keep our linear
     // BF16 cache and run one-pass ESIMD GQA4/GQA6 score/PV phases over it. The 2D
@@ -3507,22 +3688,8 @@ kernel void flash_partial(
             return;
         }
         constexpr int kScoreTile = 64;
-        static const int pv_chunk_override = [] {
-            const char *e = std::getenv("ORACLE_QWEN_PV_CHUNK");
-            const int v = e ? std::atoi(e) : 1024;
-            return e && (v == 512 || v == 1024 || v == 2048) ? v : -1;
-        }();
-        // GQA4 benefits from extra split parallelism through the shallow/mid
-        // band, then from fewer partials once combine traffic dominates:
-        // 512 keys wins through ~24K, 1024 at 32K/49K, 2048 at 64K. Preserve
-        // the already-qualified 1024-key schedule for GQA6.
-        const int kPvChunk = pv_chunk_override > 0
-                                 ? pv_chunk_override
-                                 : (G == 4 ? (M < 32768 ? 512 : (M < 65536 ? 1024 : 2048)) : 1024);
-        static const int kPvLanes = [] {
-            const char *e = std::getenv("ORACLE_QWEN_PV_LANES");
-            return e && std::atoi(e) == 4 ? 4 : 2;
-        }();
+        const int kPvChunk = qwen_pv_chunk(M, G);
+        const int kPvLanes = qwen_pv_lanes();
         const int64_t ktiles = (M + kScoreTile - 1) / kScoreTile;
         const int nsplit = static_cast<int>((M + kPvChunk - 1) / kPvChunk);
         const int64_t stride = H + 2;
@@ -4822,20 +4989,9 @@ kernel void flash_partial(
         // no G-sized state, so it handles any group size; the variants that DO
         // (v6 ESIMD, v8's accumulator arrays) fall back to v5 above G=8.
         static const bool no_qwen_esimd = std::getenv("ORACLE_GPU_NO_QWEN_ESIMD") != nullptr;
-        static const int64_t qwen_esimd_min_m_override = [] {
-            const char *e = std::getenv("ORACLE_QWEN_ESIMD_MIN_M");
-            return e ? std::max<int64_t>(1, std::strtoll(e, nullptr, 10)) : -1;
-        }();
-        // GQA4 crosses the generic kernel near 96 keys. The direct
-        // BF16-input/f64-output component oracle qualifies both geometries at
-        // that boundary and through every production PV template.
-        const int64_t qwen_esimd_min_m =
-            qwen_esimd_min_m_override > 0
-                ? qwen_esimd_min_m_override
-                : static_cast<int64_t>(96);
         const bool exact_qwen_esimd =
             !no_qwen_esimd && (flash_decode_ == 8 || flash_decode_ == 9) && window == 0 && ring == 0 &&
-            (G == 4 || G == 6) && H == 256 && n == kh * G && kv.src == nullptr && S >= qwen_esimd_min_m;
+            (G == 4 || G == 6) && H == 256 && n == kh * G && kv.src == nullptr && S >= qwen_esimd_min_m();
         if (T == 1 && H <= 512 && G <= 64 && flash_decode_ != 0 &&
             (exact_qwen_esimd || (window == 0 && ring == 0 && S >= 2048) ||
              (window > 0 && max_keys >= 512)))
@@ -7166,7 +7322,7 @@ kernel void flash_partial(
     }
 
     void reserve_attn_scratch(int dev, int64_t chunk, int64_t heads, int64_t kv_heads, int64_t head_dim,
-                              int64_t max_seq) override
+                              int64_t max_seq, int64_t decode_rows) override
     {
         if (chunk < 1 || heads < 1 || max_seq < 1)
         {
@@ -7216,6 +7372,46 @@ kernel void flash_partial(
         {
             ensure_scores(dev, std::min(chunk * heads * max_seq, kScoreGmemLimit / 4));
         }
+        // The exact Qwen ESIMD decode tier's partials and tile maxima. GQA4's
+        // PV chunk grows with depth (512 -> 1024 -> 2048 keys), so a decode
+        // needs the most partials just below a chunk switch (32K, 64K keys),
+        // not at max_seq where prewarm's decode runs. attention_rows puts up to
+        // attn_rows_cap_ verify rows' probabilities, partials and tile maxima
+        // in one launch. The bounds are final, so fit them exactly (pow2
+        // growth is for requirements that creep upward with depth).
+        if (qwen_esimd_tier(heads, kv_heads, head_dim))
+        {
+            const int64_t rows =
+                qwen_rows_tier(heads, kv_heads, head_dim) ? std::clamp<int64_t>(decode_rows, 1, attn_rows_cap_) : 1;
+            const int G = static_cast<int>(heads / kv_heads);
+            const int64_t splits = qwen_pv_splits_bound(max_seq, G);
+            const int64_t tiles = (max_seq + 63) / 64;
+            if (rows > 1)
+            {
+                reserve_exact(scores_scratch_, dev, rows * heads * max_seq * 4);
+            }
+            reserve_exact(flash_part_, dev, rows * heads * (splits * (head_dim + 2) + tiles) * 4);
+        }
+    }
+
+    // Exact-fit growth of a per-device scratch whose final bound is known.
+    void reserve_exact(std::vector<Buf> &v, int dev, int64_t bytes)
+    {
+        if (v.size() < devs_.size())
+        {
+            v.resize(devs_.size());
+        }
+        Buf &b = v[static_cast<size_t>(dev)];
+        if (b.bytes >= bytes)
+        {
+            return;
+        }
+        qs_[dev].wait();
+        if (b)
+        {
+            release(b);
+        }
+        b = alloc(dev, bytes);
     }
 
 #if ORACLE_GPU_DNNL
@@ -9172,6 +9368,12 @@ kernel void flash_partial(
     std::vector<Buf> comm_tx_; // bf16-partial all-reduce: each card's send half
     std::vector<Buf> scores_scratch_;                        // per-device gmem scores (large-S attention)
     std::vector<Buf> flash_part_;                            // flash-decode split-K partials [n,nsplit,H+2]
+    // Most decode rows attention_rows puts in one launch; its scratch scales
+    // with this. ORACLE_GPU_ATTN_ROWS (1..8) pins it; 1 is the per-row loop.
+    int attn_rows_cap_ = [] {
+        const char *e = std::getenv("ORACLE_GPU_ATTN_ROWS");
+        return std::clamp(e ? std::atoi(e) : 8, 1, 8);
+    }();
     std::vector<std::shared_ptr<sycl::kernel>> ocl_kernels_; // variant-7 OpenCL flash partial
     std::vector<Buf> rin_scratch_;                           // router_f64 kernel-1 output, f64 [T, D]
     int sealed_ = 0;                                         // 0=off, 1=log post-load allocs, 2=abort on first

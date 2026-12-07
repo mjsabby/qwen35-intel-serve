@@ -238,9 +238,11 @@ class Backend
     // given the model's shape rather than a byte count (per-device query and
     // KV heads and the head dim, so it can also qualify the fused prefill
     // attention, which needs no scratch, and skip the reservations it obsoletes).
+    // decode_rows bounds the query rows one attention_rows() call can carry
+    // (1 when the model never verifies a draft).
     virtual void reserve_attn_scratch(int dev, int64_t chunk, int64_t heads,
                                       int64_t kv_heads, int64_t head_dim,
-                                      int64_t max_seq) = 0;
+                                      int64_t max_seq, int64_t decode_rows) = 0;
 
     // ---- Q8_0 weight tier (serving; NOT the bf16 twin contract — a separate
     // accuracy class gated against llama.cpp-Q8_0 on the same bit-identical
@@ -343,6 +345,14 @@ class Backend
     // GPUGPU: bidirectional image-block masks land with the media phase.
     virtual void attention(int dev, const Buf &q, const Buf &k, const Buf &v, const Buf &out, int64_t T, int64_t S0,
                            int64_t S, int n, int kh, int H, int64_t window, int64_t ring = 0) = 0;
+
+    // Decode attention for a block of T query rows over a linear global cache:
+    // row t is the decode query at position S0 + t against keys [0, S0 + t],
+    // bitwise what T separate T == 1 attention() calls produce (speculative
+    // verify and MTP commit rows). Unlike a T > 1 attention() call, it never
+    // takes the prefill tiers.
+    virtual void attention_rows(int dev, const Buf &q, const Buf &k, const Buf &v, const Buf &out, int64_t T,
+                                int64_t S0, int n, int kh, int H) = 0;
 
     // k=v cache-sharing (global k_eq_v layers): instead of separate K/V caches,
     // the source cache holds the bf16 k_proj output [S,kh,H] and rn holds its
