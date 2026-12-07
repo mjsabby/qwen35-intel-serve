@@ -158,8 +158,9 @@ No assistant checkpoint is needed: both Qwen3.6 checkpoints contain an
 
 Each round drafts `--draft-k` tokens (default 6) with the MTP head and
 verifies them in one target forward. Verification reproduces plain T=1
-decoding bit for bit -- its oneDNN GEMMs are row-invariant and its
-attention runs the decode kernel one row at a time -- on checkpoints whose
+decoding bit for bit -- its oneDNN GEMMs are row-invariant and each row's
+attention repeats the decode kernel's arithmetic, batched so the rows share
+one pass over the K/V cache -- on checkpoints whose
 decode projections also run on oneDNN (hidden size >= 4096: 9B, 27B); the
 0.8B/2B decode keeps faster hand-written GEMVs, so there verification agrees
 within the oneDNN tier's band instead. A partial rejection rewinds only the
@@ -174,7 +175,8 @@ draft and verify argmaxes run on the device.
 Measured on 27B BF16, 2 cards, real chat prompts, 144 generated tokens,
 against 18.8 tok/s for T=1 decoding on the same engine (19.2 tok/s plain):
 code 55.5, reasoning 55.3, code edit 68.1, prose 35.2 tok/s at k=6; at a
-91.5K-token context 32.0 vs 16.0 tok/s (k=4). The
+91.5K-token context 39.6 vs 16.1 tok/s (k=6; 39.1 at k=4), and at a
+147K-token context 33.5 vs 14.7 tok/s (k=6). The
 gain is workload-dependent: low-acceptance text gains least. `--mtp-exact`
 verifies with the tiled hand-written matmuls instead of oneDNN; it is much
 slower and, unlike the default, not bitwise equal to plain decoding, so it

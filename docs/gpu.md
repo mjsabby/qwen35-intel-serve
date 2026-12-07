@@ -113,9 +113,38 @@ prefill path: together 0.40 GiB more free memory per card at 98K. If the
 partition cannot be built at prewarm, the backend reserves for the GEMM tier
 as before.
 
-Speculative verify blocks and MTP commits do not use this tier: they run the
-`T == 1` decode kernel row by row, which is what keeps greedy MTP bitwise equal
-to plain decoding.
+Speculative verify blocks and MTP commits do not use this tier: each row is an
+ordinary decode query, computed with the `T == 1` decode kernel's exact
+arithmetic, which is what keeps greedy MTP bitwise equal to plain decoding.
+On the exact Qwen GQA4/GQA6 tier, `attention_rows` runs up to eight such rows
+per launch (`qwen_gqa_scores_rows` / `qwen_gqa_pv_rows`): every work-group
+walks its K or V tile once per row in turn, so the tile is read from DRAM
+once for the block instead of once per row. A launch never mixes PV chunk
+sizes (GQA4 changes chunk at 32K and 64K keys); rows outside the tier, and
+`ORACLE_GPU_ATTN_ROWS=1`, take the single-row dispatch. Prewarm reserves the
+tier's partials exactly at their bound, which for GQA4 sits just below a chunk
+switch (32K or 64K keys) rather than at `max_seq`, where prewarm's own decode
+runs: before this, a sealed plain 9B at `--max-seq 65536` aborted on its first
+decode near 32K tokens. With MTP the reservation covers eight rows'
+probabilities and partials (~60 MiB per card at 155,648 on 27B).
+
+At 91.5K keys on one 27B card (12 query heads, 2 KV heads), the kernels'
+scores + PV phases for a block of rows (`tools/attn_rows_bench.cpp`):
+
+| rows | per-row loop | batched | per row, batched |
+|---:|---:|---:|---:|
+| 2 | 1.00 ms | 0.83 ms | 0.41 ms |
+| 5 | 2.51 ms | 1.81 ms | 0.36 ms |
+| 8 | 4.00 ms | 2.76 ms | 0.35 ms |
+
+Reading K or V once is now the small part: at eight rows each phase costs
+~0.17 ms per row against a ~0.15 ms DRAM floor for the whole block. What
+remains is per-row instruction and L2 traffic in the exact kernels (the score
+phase's per-key horizontal reductions, the PV phase re-reading probabilities
+once per 16-wide slice of the head dimension). Closing that gap needs a
+decode-attention formulation whose per-row arithmetic is cheap to repeat --
+XMX (DPAS) score and PV products shared by `T == 1` and the verify rows, so
+MTP stays bitwise.
 
 ### Gated DeltaNet scan
 
@@ -246,6 +275,7 @@ vision patches and can be changed with `ORACLE_MAX_VISION_PATCHES`.
 | `ORACLE_MAX_VISION_PATCHES=N` | upfront vision capacity |
 | `ORACLE_GPU_NO_DNNL=1` | diagnostic oneDNN A/B |
 | `ORACLE_GPU_NO_SDPA=1` | diagnostic: prefill attention on the GEMM tier instead of fused SDPA |
+| `ORACLE_GPU_ATTN_ROWS=1..8` | rows per batched verify-attention launch (default 8); `1` is the per-row A/B control |
 | `ORACLE_GPU_ALLREDUCE=scatter\|bf16` | experimental cross-card exchanges (see docs/remaining-work.md); default `full` |
 | `ORACLE_GPU_MMVQ=0|1` | diagnostic Q8 decode variant pin |
 

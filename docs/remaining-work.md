@@ -73,8 +73,9 @@ The following are passing now:
 - packed/split experts, grouped MoE prefill, singleton fusion, and shared
   expert;
 - in-checkpoint MTP whose greedy output is bitwise identical to plain
-  decoding on 9B/27B (verification reproduces T=1 decode row by row; partial
-  rejection replays only the recurrent state);
+  decoding on 9B/27B (verification repeats the T=1 decode arithmetic for
+  every row, batched over one K/V pass; partial rejection replays only the
+  recurrent state);
 - image, video, mixed image+video prompts, vision 2-D RoPE, and text 3-D
   M-RoPE;
 - OpenAI Chat/Completions/Responses and Anthropic adapters;
@@ -94,6 +95,7 @@ Deepest-position sealed prewarm passes at:
 | 27B BF16, 2 GPU, auto plan (real 146,853-token ingest, 4/4 needles) | 147,456 | 0.60 / 1.83 GiB |
 | 27B BF16 text-only (`--no-vision`), 2 GPU, auto plan (real 187,803-token ingest, 4/4 needles) | 188,416 | 0.57 / 0.57 GiB |
 | 27B BF16 MTP, 2 GPU, auto plan (147,360-token prompt, MTP bitwise == plain) | 155,648 | 0.68 / 0.68 GiB |
+| same, batched verify attention (8-row scratch reserved) | 155,648 | 0.62 / 0.62 GiB |
 | 35B-A3B Q8, 2 GPU | 262,144 | 10.45 / 11.63 GiB |
 | 35B-A3B Q8 MTP, 2 GPU | 262,144 | 9.74 / 10.93 GiB |
 
@@ -521,9 +523,10 @@ Resolved for 27B BF16 (2026-12-07). Stock MTP paid a whole-backbone T=1
 replay for every partially rejected round and verified attention on the
 GEMM tier, which also made greedy MTP diverge from plain decoding. Partial
 rejection now replays only conv + scan from inputs the verify block captured
-(~1.5 ms), verify attention runs the decode kernel per row (bitwise T=1),
-and greedy argmaxes run on the device. Measured with `tools/spec_exact.sh`
-(real prompts, 144 tokens, every token identical to plain greedy):
+(~1.5 ms), verify attention repeats the decode kernel's arithmetic per row
+(bitwise T=1), and greedy argmaxes run on the device. Measured with
+`tools/spec_exact.sh` (real prompts, 144 tokens, every token identical to
+plain greedy):
 
 | 27B, 2 GPU | T=1 | k=2 | k=4 | k=6 | k=8 |
 |---|---:|---:|---:|---:|---:|
@@ -535,19 +538,32 @@ and greedy argmaxes run on the device. Measured with `tools/spec_exact.sh`
 | Q8 code edit | 29.8 | 36.6 | 36.9 | 33.4 | |
 | Q8 prose | 30.1 | 28.3 | 23.3 | 18.3 | |
 
-The default `--draft-k` is now 6 (best mean on that corpus). BF16 at a real
-91.5K-token context: 32.0 tok/s vs 16.0 plain (k=4). Q8 MTP only helps
-high-acceptance text: its small-T verify GEMVs grow with T, unlike the flat
-BF16 oneDNN GEMMs. Remaining levers: a multi-row Q8 verify GEMV, a
-multi-query decode-attention kernel for deep verify blocks, and an adaptive
-draft length. 35B-A3B MTP has not been re-measured (the snapshot on this box
-is the unsupported `qwen4_moe` architecture).
+The default `--draft-k` is now 6 (best mean on that corpus). Q8 MTP only
+helps high-acceptance text: its small-T verify GEMVs grow with T, unlike the
+flat BF16 oneDNN GEMMs. Remaining levers: a multi-row Q8 verify GEMV, cheaper
+per-row verify attention (below), a cheaper draft head, and an adaptive draft
+length. 35B-A3B MTP has not been re-measured (the snapshot on this box is the
+unsupported `qwen4_moe` architecture).
 
 The table predates the fused prefill attention. With it, the code prompt's
 greedy continuation changes at an exact logit tie (generated token 88), and
 MTP on the new text runs 45.1 / 45.7 tok/s at k=4/8 (acceptance 0.57 / 0.39);
 the other three prompts reproduce their rows within 3%, and every token is
 still bitwise equal to plain greedy.
+
+Deep contexts (27B BF16, code prompt, 96 tokens, every token bitwise equal to
+plain greedy; same build, `ORACLE_GPU_ATTN_ROWS=1` is the per-row loop):
+
+| context | plain T=1 | per-row verify k=4 / 6 / 8 | batched verify k=4 / 6 / 8 |
+|---|---:|---:|---:|
+| 91,557 tokens (98,304 allocated) | 16.1 | 34.0 / 33.1 / 32.9 | 39.1 / 39.6 / 39.1 |
+| 147,360 tokens (155,648, sealed) | 14.7 | 25.6 (k=4, Phase 5) | 30.8 / 33.5 / 29.1 |
+
+Acceptance at 91.5K is 0.74 / 0.62 / 0.57. The batched kernels read each K/V
+tile once per block, but still repeat the exact per-row instruction stream
+(score reductions, probability re-reads), so eight rows cost 2.76 ms per layer
+and card at 91.5K against 4.00 ms for the loop and a ~0.3 ms DRAM floor; see
+docs/gpu.md.
 
 Policy:
 
@@ -563,9 +579,10 @@ path has moved the production result to 17.33 tok/s at 64K; the earlier
 8K/32K/64K/98K, with 4/4 retrieval and no post-seal allocation. Exact GQA4
 and GQA6 and the final projection policy are complete. Prefill attention at
 depth is the fused SDPA tier (98K ingest 107.7 → 62.5 s). Verify blocks at
-depth still run the decode kernel once per row, so deep verify attention
-grows with the draft length; a multi-query decode kernel that shares one K/V
-pass across the rows is the open lever there. The next work is to measure the
+depth share one K/V pass across their rows (+15–20% speculative decode at
+91.5K–147K), but each row still costs about one exact decode pass of
+instructions; XMX score/PV products shared by T == 1 and the verify rows are
+the open lever there. The next work is to measure the
 configurations that reach 262K. Do not weaken deterministic behavior or allow
 post-seal growth.
 
