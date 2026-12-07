@@ -150,7 +150,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--mtp", action="store_true")
     parser.add_argument("--mtp-exact", action="store_true")
-    parser.add_argument("--draft-k", type=int, default=4)
+    parser.add_argument("--draft-k", type=int, default=6)
     parser.add_argument("--no-flash-prefill", action="store_true")
     parser.add_argument("--llama-pp", type=float, default=None,
                         help="optional externally measured llama.cpp pp t/s")

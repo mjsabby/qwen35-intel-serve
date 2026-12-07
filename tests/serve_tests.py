@@ -56,6 +56,57 @@ draws = [sampler.sample(flat, [])[0] for _ in range(100)]
 check(max(draws) > 1000, "top_k=0 samples the whole vocabulary")
 
 
+def ref_vocab_top_p(lg, top_p, min_p, temperature):
+    """The original top_k=0 nucleus: stable-argsort the whole vocabulary."""
+    order = np.argsort(-lg, kind="stable")
+    cand, cl = order, lg[order]
+    keep = cl > -np.inf
+    cand, cl = cand[keep], cl[keep]
+    e = np.exp(cl - cl.max())
+    probs = e / e.sum()
+    n = int(np.searchsorted(np.cumsum(probs), top_p) + 1)
+    cand, cl, probs = cand[:n], cl[:n], probs[:n]
+    if min_p > 0.0:
+        keep = probs >= min_p * probs.max()
+        cand, cl = cand[keep], cl[keep]
+    x = cl / np.float32(temperature)
+    f = np.exp(x - x.max())
+    f = f / f.sum()
+    return cand, f / f.sum()
+
+
+nucleus_rng = np.random.default_rng(11)
+for vocab, scale, quant, masked in ((4096, 3.0, 0, 0.0), (4096, 0.05, 0, 0.0),
+                                    (20000, 0.01, 0, 0.0), (4096, 2.0, 0.5, 0.0),
+                                    (4096, 2.0, 0.25, 0.3), (2000, 1.0, 0, 0.9),
+                                    (248320, 3.0, 0, 0.0)):
+    lg = (nucleus_rng.standard_normal(vocab) * scale).astype(np.float32)
+    if quant:
+        lg = (np.round(lg / quant) * quant).astype(np.float32)  # boundary ties
+    if masked:
+        lg[nucleus_rng.random(vocab) < masked] = -np.inf
+    for top_p in (0.05, 0.5, 0.9, 0.95, 0.999, 1.0 - 1e-9):
+        for min_p, temperature in ((0.0, 0.7), (0.05, 1.3)):
+            params = SampleParams(temperature=temperature, top_k=0, top_p=top_p,
+                                  min_p=min_p, seed=5)
+            _, cand, probs, kind = Sampler(params)._transformed(lg, [])
+            ref_cand, ref_probs = ref_vocab_top_p(lg, top_p, min_p, temperature)
+            check(kind == "dist" and np.array_equal(cand, ref_cand)
+                  and np.array_equal(probs, ref_probs)
+                  and probs.dtype == ref_probs.dtype,
+                  f"vocab top_p bitwise (V={vocab} scale={scale} q={quant} "
+                  f"mask={masked} p={top_p} min_p={min_p})")
+fast = Sampler(SampleParams(temperature=0.8, top_k=0, top_p=0.9, seed=3))
+ref = np.random.default_rng(3)
+cand, probs = ref_vocab_top_p(lg, 0.9, 0.0, 0.8)
+check([fast.sample(lg, [])[0] for _ in range(50)]
+      == [int(cand[ref.choice(cand.size, p=probs)]) for _ in range(50)],
+      "vocab top_p seeded draws match the stable-argsort reference")
+all_masked = np.full(64, -np.inf, dtype=np.float32)
+check(Sampler(SampleParams(temperature=1, top_k=0, top_p=0.9)).sample(
+    all_masked, [])[0] == 0, "vocab top_p fully masked falls back")
+
+
 # Stop-string boundary behavior.
 from serve.detok import StopStrings
 

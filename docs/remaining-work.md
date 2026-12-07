@@ -70,8 +70,9 @@ The following are passing now:
 - full attention plus recurrent Gated DeltaNet state;
 - packed/split experts, grouped MoE prefill, singleton fusion, and shared
   expert;
-- in-checkpoint MTP with target verification and recurrent-state
-  rollback/replay;
+- in-checkpoint MTP whose greedy output is bitwise identical to plain
+  decoding on 9B/27B (verification reproduces T=1 decode row by row; partial
+  rejection replays only the recurrent state);
 - image, video, mixed image+video prompts, vision 2-D RoPE, and text 3-D
   M-RoPE;
 - OpenAI Chat/Completions/Responses and Anthropic adapters;
@@ -86,6 +87,7 @@ Deepest-position sealed prewarm passes at:
 | 27B Q8, 1 GPU | 16,384 | 1.95 GiB |
 | 27B BF16, 2 GPU | 98,304 | 1.88 / 3.11 GiB |
 | 27B BF16 MTP, 2 GPU | 81,920 | 1.71 / 2.94 GiB |
+| 27B BF16 MTP, 2 GPU (real 91,557-token ingest + MTP decode) | 98,304 | 0.89 / 2.12 GiB |
 | 35B-A3B Q8, 2 GPU | 262,144 | 10.45 / 11.63 GiB |
 | 35B-A3B Q8 MTP, 2 GPU | 262,144 | 9.74 / 10.93 GiB |
 
@@ -453,11 +455,33 @@ the tested shape and reduced MTP acceptance.
 
 ### MTP regressions
 
-Q8 MTP is slower than Q8 plain on 27B, and 35B-A3B MTP is slower than plain.
-Profile draft, target verification, vocabulary head, and rollback separately.
-Sweep `draft_k` over a corpus of real prompts rather than filler tokens.
+Resolved for 27B BF16 (2026-12-07). Stock MTP paid a whole-backbone T=1
+replay for every partially rejected round and verified attention on the
+GEMM tier, which also made greedy MTP diverge from plain decoding. Partial
+rejection now replays only conv + scan from inputs the verify block captured
+(~1.5 ms), verify attention runs the decode kernel per row (bitwise T=1),
+and greedy argmaxes run on the device. Measured with `tools/spec_exact.sh`
+(real prompts, 144 tokens, every token identical to plain greedy):
 
-Likely policy after measurement:
+| 27B, 2 GPU | T=1 | k=2 | k=4 | k=6 | k=8 |
+|---|---:|---:|---:|---:|---:|
+| BF16 code | 18.8 | 43.8 | 51.1 | 55.5 | 57.3 |
+| BF16 reasoning | 18.8 | 41.3 | 51.0 | 55.3 | 53.4 |
+| BF16 code edit | 18.7 | 45.5 | 62.3 | 68.1 | 69.4 |
+| BF16 prose | 18.9 | 35.7 | 36.5 | 35.2 | 31.8 |
+| Q8 code | 29.8 | 32.7 | 27.5 | 24.3 | |
+| Q8 code edit | 29.8 | 36.6 | 36.9 | 33.4 | |
+| Q8 prose | 30.1 | 28.3 | 23.3 | 18.3 | |
+
+The default `--draft-k` is now 6 (best mean on that corpus). BF16 at a real
+91.5K-token context: 32.0 tok/s vs 16.0 plain (k=4). Q8 MTP only helps
+high-acceptance text: its small-T verify GEMVs grow with T, unlike the flat
+BF16 oneDNN GEMMs. Remaining levers: a multi-row Q8 verify GEMV, a
+multi-query decode-attention kernel for deep verify blocks, and an adaptive
+draft length. 35B-A3B MTP has not been re-measured (the snapshot on this box
+is the unsupported `qwen4_moe` architecture).
+
+Policy:
 
 - retain 27B BF16 MTP as the throughput default;
 - leave 27B Q8 and 35B-A3B Q8 plain by default unless per-round cost falls;
@@ -527,7 +551,13 @@ Several correctness bugs were already found and fixed. Keep these invariants:
    not only the all-zero warmup's repeated experts.
 4. Two-card reductions use deterministic device-to-device staging and local
    fixed-order reduction; do not introduce peer atomics or unordered sums.
-5. MTP partial rejection restores recurrent state and replays committed rows.
+5. MTP verification must reproduce plain T=1 decoding row by row (verify
+   attention runs the decode kernel per row; GEMMs stay row-invariant -- this
+   is bitwise where T=1 projections also run on oneDNN, hidden >= 4096), and
+   partial rejection rewinds only the DeltaNet state, replaying conv + scan
+   over the committed rows from the verify block's captured inputs. A round
+   abandoned before commit is rewound before the cache is reused.
+   `tools/spec_exact.sh` gates greedy MTP == plain greedy, bitwise.
 6. Media token accounting uses the expanded/materialized image/video prompt,
    including Qwen video timestamps and per-frame grids.
 7. Small Qwen snapshots without `generation_config.json` derive both

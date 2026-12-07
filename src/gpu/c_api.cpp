@@ -52,24 +52,32 @@ struct SpecContext
     std::vector<int32_t> drafts;
     std::vector<int32_t> block;
     std::vector<int32_t> committed;
-    std::vector<float> work_logits;
+    std::vector<int32_t> best_rows;
     int32_t pending = -1;
     int verified_k = -1;
     int64_t base_start = -1;
     bool fast_verify = true;
 };
 
+// First maximum of a logits row, as a `>` scan finds it, in two passes the
+// compiler vectorizes (the max, then its first index): a 248K-entry row in
+// 22 us instead of the 620 us of a compare-and-branch loop (measured).
 int32_t argmax_row(const float *row, int64_t vocab)
 {
-    int32_t best = 0;
-    for (int32_t i = 1; i < vocab; ++i)
+    float best = row[0];
+#pragma omp simd reduction(max : best)
+    for (int64_t i = 1; i < vocab; ++i)
     {
-        if (row[i] > row[best])
+        best = row[i] > best ? row[i] : best;
+    }
+    for (int64_t i = 0; i < vocab; ++i)
+    {
+        if (row[i] == best)
         {
-            best = i;
+            return static_cast<int32_t>(i);
         }
     }
-    return best;
+    return 0;
 }
 
 template <typename F>
@@ -93,10 +101,14 @@ void spec_verify_tier(SpecContext &c, F &&fn)
     c.backend->set_flash_prefill(true);
 }
 
-void spec_verify_current(SpecContext &c, int k, float *target_rows)
+// Verify the pending lead plus c.drafts as one block. Exactly one of
+// target_rows ([k+1,vocab] f32 logits) and best_rows ([k+1] greedy ids) is
+// requested.
+void spec_verify_current(SpecContext &c, int k, float *target_rows,
+                         int32_t *best_rows)
 {
     if (c.pending < 0 || k < 1 || k > kSpecMaxDraft ||
-        k + 1 > c.model->chunk_size() || !target_rows ||
+        k + 1 > c.model->chunk_size() || !target_rows == !best_rows ||
         static_cast<int>(c.drafts.size()) != k)
     {
         throw std::runtime_error("spec verify: invalid draft block");
@@ -111,8 +123,16 @@ void spec_verify_current(SpecContext &c, int k, float *target_rows)
     c.block[0] = c.pending;
     std::copy(c.drafts.begin(), c.drafts.end(), c.block.begin() + 1);
     c.model->snapshot_state();
-    spec_verify_tier(
-        c, [&] { c.model->forward_verify_f32(c.block, target_rows); });
+    spec_verify_tier(c, [&] {
+        if (target_rows)
+        {
+            c.model->forward_verify_f32(c.block, target_rows);
+        }
+        else
+        {
+            c.model->forward_verify_argmax(c.block, best_rows);
+        }
+    });
     c.verified_k = k;
 }
 
@@ -130,27 +150,12 @@ void spec_commit_current(SpecContext &c, int accepted,
     std::copy_n(c.drafts.begin(), accepted, c.committed.begin() + 1);
 
     // A rejected verification block has advanced the recurrent DeltaNet
-    // state too far. Restore the pre-verify snapshot and replay only the
-    // committed prefix. Full-attention caches are overwritten at the same
-    // logical positions during that replay.
+    // state too far. Its committed prefix is final as computed (K/V rows,
+    // target hiddens), so only the recurrent state is rewound and replayed
+    // over that prefix -- no backbone replay.
     if (accepted != c.verified_k)
     {
-        c.model->restore_snapshot();
-        if (c.fast_verify)
-        {
-            // A shorter oneDNN batch has a different DPAS reduction shape
-            // from the verified block. Rebuild rejected prefixes through the
-            // serving engine's canonical T==1 path.
-            c.model->forward_verify_sequential_f32(
-                c.committed, c.work_logits.data());
-        }
-        else
-        {
-            spec_verify_tier(c, [&] {
-                c.model->forward_verify_f32(c.committed,
-                                            c.work_logits.data());
-            });
-        }
+        c.model->rollback_verify(accepted + 1);
     }
     c.model->mtp_commit_rows(c.committed, c.base_start);
 
@@ -511,10 +516,7 @@ void *oracle_spec_open(const char *model, const char * /*assistant_model*/,
         context->drafts.reserve(kSpecMaxDraft);
         context->block.reserve(kSpecMaxDraft + 1);
         context->committed.reserve(kSpecMaxDraft + 1);
-        context->work_logits.resize(
-            static_cast<size_t>(
-                static_cast<int64_t>(kSpecMaxDraft + 1) *
-                context->config.vocab_size));
+        context->best_rows.resize(kSpecMaxDraft + 1);
         return context.release();
     }
     catch (const std::exception &e)
@@ -598,6 +600,14 @@ int64_t oracle_spec_reprefill(void *handle, int64_t common,
         {
             throw std::runtime_error("spec reprefill: invalid arguments");
         }
+        // A round cut off between verify and commit (its client went away
+        // mid-stream) still holds its block in the caches: rewind to the
+        // committed history before reusing it.
+        if (c.verified_k >= 0)
+        {
+            c.model->restore_snapshot();
+            c.verified_k = -1;
+        }
         if (common == static_cast<int64_t>(c.history.size()))
         {
             std::vector<int32_t> tail(ids, ids + count);
@@ -660,12 +670,12 @@ int oracle_spec_verify(void *handle, const int32_t *drafts, int k,
 {
     return guarded([&] {
         auto &c = *static_cast<SpecContext *>(handle);
-        if (!drafts || k < 1 || k > kSpecMaxDraft)
+        if (!drafts || k < 1 || k > kSpecMaxDraft || !target_rows)
         {
             throw std::runtime_error("spec verify: invalid drafts");
         }
         c.drafts.assign(drafts, drafts + k);
-        spec_verify_current(c, k, target_rows);
+        spec_verify_current(c, k, target_rows, nullptr);
     });
 }
 
@@ -674,16 +684,35 @@ int oracle_spec_draft(void *handle, int k, int32_t *drafts,
 {
     return guarded([&] {
         auto &c = *static_cast<SpecContext *>(handle);
-        if (!drafts || k < 1 || k > kSpecMaxDraft)
+        if (!drafts || k < 1 || k > kSpecMaxDraft || !target_rows)
         {
             throw std::runtime_error("spec draft: invalid arguments");
         }
         c.drafts.resize(static_cast<size_t>(k));
-        c.model->mtp_draft(c.pending, k, c.drafts.data(),
-                           c.work_logits.data());
+        c.model->mtp_draft(c.pending, k, c.drafts.data());
         std::memcpy(drafts, c.drafts.data(),
                     static_cast<size_t>(k) * sizeof(int32_t));
-        spec_verify_current(c, k, target_rows);
+        spec_verify_current(c, k, target_rows, nullptr);
+    });
+}
+
+// oracle_spec_draft for plain greedy decoding: best_rows[j] receives the
+// target's greedy token after block[j] (block = pending + drafts), argmax'd
+// on the device, so no logits cross PCIe.
+int oracle_spec_draft_greedy(void *handle, int k, int32_t *drafts,
+                             int32_t *best_rows)
+{
+    return guarded([&] {
+        auto &c = *static_cast<SpecContext *>(handle);
+        if (!drafts || !best_rows || k < 1 || k > kSpecMaxDraft)
+        {
+            throw std::runtime_error("spec draft: invalid arguments");
+        }
+        c.drafts.resize(static_cast<size_t>(k));
+        c.model->mtp_draft(c.pending, k, c.drafts.data());
+        std::memcpy(drafts, c.drafts.data(),
+                    static_cast<size_t>(k) * sizeof(int32_t));
+        spec_verify_current(c, k, nullptr, best_rows);
     });
 }
 
@@ -700,47 +729,39 @@ int32_t oracle_spec_pending(void *handle)
     return static_cast<SpecContext *>(handle)->pending;
 }
 
+// One greedy round: draft, verify, accept the matching prefix, commit.
+// next_logits [vocab] (optional) receives the target row that chose the
+// next pending token.
 int oracle_spec_round(void *handle, int k, int32_t *committed,
                       int *committed_count, float *next_logits)
 {
     auto &c = *static_cast<SpecContext *>(handle);
     try
     {
-        if (!committed || !committed_count || !next_logits ||
-            k < 1 || k > kSpecMaxDraft)
+        if (!committed || !committed_count || k < 1 || k > kSpecMaxDraft)
         {
             throw std::runtime_error("spec round: invalid arguments");
         }
         c.drafts.resize(static_cast<size_t>(k));
-        c.model->mtp_draft(c.pending, k, c.drafts.data(),
-                           c.work_logits.data());
-        spec_verify_current(c, k, c.work_logits.data());
+        c.model->mtp_draft(c.pending, k, c.drafts.data());
+        spec_verify_current(c, k, nullptr, c.best_rows.data());
 
         int accepted = 0;
-        while (accepted < k)
+        while (accepted < k &&
+               c.best_rows[static_cast<size_t>(accepted)] ==
+                   c.drafts[static_cast<size_t>(accepted)])
         {
-            const float *row =
-                c.work_logits.data() +
-                static_cast<int64_t>(accepted) * c.config.vocab_size;
-            if (argmax_row(row, c.config.vocab_size) !=
-                c.drafts[static_cast<size_t>(accepted)])
-            {
-                break;
-            }
             ++accepted;
         }
-        const float *next_row =
-            c.work_logits.data() +
-            static_cast<int64_t>(accepted) * c.config.vocab_size;
-        const int32_t next =
-            argmax_row(next_row, c.config.vocab_size);
-        std::memcpy(next_logits, next_row,
-                    static_cast<size_t>(c.config.vocab_size) * sizeof(float));
-
+        if (next_logits)
+        {
+            c.model->verify_logits_row(accepted, next_logits);
+        }
         committed[0] = c.pending;
         std::copy_n(c.drafts.begin(), accepted, committed + 1);
         *committed_count = accepted + 1;
-        spec_commit_current(c, accepted, next);
+        spec_commit_current(c, accepted,
+                            c.best_rows[static_cast<size_t>(accepted)]);
         return accepted;
     }
     catch (const std::exception &e)

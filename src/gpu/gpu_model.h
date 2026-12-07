@@ -59,12 +59,26 @@ class GpuModel
     void forward_logits_f32(const std::vector<int32_t> &ids, float *out);
     // Append ids and return every appended position [ids,vocab] as f32.
     void forward_all_f32(const std::vector<int32_t> &ids, float *out);
-    // Batched speculative target verification. The backend's active prefill
-    // tier selects oneDNN-fast or bitwise-neutral tiled matmuls.
+    // Batched speculative target verification, [ids,vocab] f32 rows. On the
+    // oneDNN tier every row is what sequential T == 1 decode would produce --
+    // bitwise when the T == 1 projections also run on oneDNN (hidden >= 4096):
+    // its GEMMs are row-invariant and its attention runs the decode kernel one
+    // row at a time. The block's recurrent-state inputs are kept for
+    // rollback_verify.
     void forward_verify_f32(const std::vector<int32_t> &ids, float *out);
-    // Exact T==1 replay used when a fast verification block is rejected.
-    void forward_verify_sequential_f32(const std::vector<int32_t> &ids,
-                                       float *out);
+    // Same verification, returning each row's greedy token (first-max argmax
+    // taken on the device) instead of logits.
+    void forward_verify_argmax(const std::vector<int32_t> &ids,
+                               int32_t *best_rows);
+    // Row `row` of the last verification's logits, as forward_verify_f32
+    // would have returned it.
+    void verify_logits_row(int64_t row, float *out);
+    // Keep only the first `keep` rows of the last verification block. Its
+    // K/V rows and target hiddens are already right for that prefix; only
+    // the DeltaNet state ran past it, so the snapshot is restored and just
+    // conv-shift + scan are replayed from the captured inputs (~1.5 ms vs a
+    // whole-backbone replay).
+    void rollback_verify(int64_t keep);
 
     // Fresh-cache multimodal prefill. pixel_values/grid/type ids come from
     // Qwen3VLProcessor; image/video-pad embeddings are replaced with tower
@@ -91,7 +105,8 @@ class GpuModel
         return mtp_cache_len_;
     }
     // Generate k greedy MTP proposals beginning with the target-sampled
-    // pending token. Per-proposal draft logits are optional [k,vocab].
+    // pending token. Each step's argmax is taken on the device; per-proposal
+    // draft logits [k,vocab] are downloaded only when requested.
     void mtp_draft(int32_t pending, int k, int32_t *drafts,
                    float *draft_logits = nullptr);
     // Advance a caller-sampled MTP chain. step 0 rewinds uncommitted MTP rows
@@ -159,6 +174,12 @@ class GpuModel
         std::vector<Buf> gdn_state;
         std::vector<Buf> gdn_conv_snapshot;
         std::vector<Buf> gdn_state_snapshot;
+        // Recurrent inputs (pre-conv q|k|v rows, beta, alpha) of the last
+        // speculative verify block, written there instead of the shared
+        // scratch so rollback_verify can replay a kept prefix. MTP only.
+        std::vector<Buf> gdn_verify_raw;
+        std::vector<Buf> gdn_verify_beta;
+        std::vector<Buf> gdn_verify_a;
 
         // Dense MLP: row-concatenated gate|up plus column-sliced down.
         std::vector<Mat> gate_up;
@@ -242,6 +263,7 @@ class GpuModel
     int64_t position_delta_ = 0;
     int64_t mtp_cache_len_ = 0;
     int64_t logits_rows_ = 1;
+    int64_t verify_rows_ = 0; // rows of the captured verify block, 0 = none
 
     std::vector<Mat> embed_;
     std::vector<Mat> head_;
@@ -249,6 +271,8 @@ class GpuModel
     std::vector<Buf> rope_;
     std::vector<LayerBufs> layers_;
     std::vector<Scratch> scratch_;
+    std::vector<Buf> argmax_keys_;        // [logits_rows_] u64 per device
+    std::vector<uint64_t> argmax_host_;   // [g_, logits_rows_] read-back
     std::unique_ptr<VisionModel> vision_;
     std::vector<float> dynamic_rope_host_;
 
@@ -287,18 +311,26 @@ class GpuModel
     void allocate_scratch();
     void forward_core(const int32_t *ids, int64_t T,
                       const int64_t *positions3 = nullptr,
-                      const int32_t *media_rows = nullptr);
+                      const int32_t *media_rows = nullptr,
+                      bool verify = false);
+    void verify_block(const std::vector<int32_t> &ids);
+    void attention_decode_rows(int dev, const Buf &q, const Buf &k_cache,
+                               const Buf &v_cache, const Buf &out, int64_t T,
+                               int64_t S0);
     void moe_block(LayerBufs &layer, int64_t T);
     void head_rows(int64_t row0, int64_t rows, float *out);
+    void head_rows_argmax(int64_t row0, int64_t rows, int32_t *best);
+    void read_argmax(int64_t rows, int32_t *best);
     void reduce_round_to_tmp(int64_t elements);
     const Buf &rope_for_chunk(int dev, int64_t T,
                               const int64_t *positions3,
                               int64_t &pos0);
     void mtp_prefill_chunk(const int32_t *ids, int64_t T,
-                           bool update_previous);
-    void mtp_layer_forward(int64_t T);
-    void mtp_step(int32_t token, float *logits);
-    void mtp_head(const std::vector<Buf> &hidden, float *out);
+                           bool update_previous,
+                           bool decode_attention = false);
+    void mtp_layer_forward(int64_t T, bool decode_attention = false);
+    int32_t mtp_step(int32_t token, float *logits);
+    int32_t mtp_head(const std::vector<Buf> &hidden, float *out);
 };
 
 } // namespace gpu

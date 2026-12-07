@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <execinfo.h> // backtrace() for the post-load allocation seal
+#include <list>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -90,6 +91,17 @@ template <typename T> inline T sg_sum(sycl::sub_group sg, T v)
         v += sycl::shift_group_left(sg, v, off);
     }
     return sycl::group_broadcast(sg, v, 0);
+}
+
+// argmax_rows_f32 key: the value's order-preserving bits above the
+// complemented index, so the unsigned maximum is the largest value at its
+// LOWEST index. Max is order-independent, so any reduction tree gives the
+// same key. -0.0 folds into +0.0 (they compare equal); NaN sorts below all.
+inline uint64_t argmax_key(float v, int64_t i)
+{
+    const uint32_t b = sycl::bit_cast<uint32_t>(v + 0.0f);
+    const uint32_t order = v != v ? 0u : (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    return (static_cast<uint64_t>(order) << 32) | static_cast<uint32_t>(~static_cast<uint32_t>(i));
 }
 
 // gelu tanh approximation, f32 — same formula as the twin's gelu_tanh_f32.
@@ -1299,19 +1311,48 @@ class SyclBackend final : public Backend
         const dnnl::memory::desc b_md({Kd, N}, dt::bf16, dnnl::memory::dims{bs0, bs1});
         const dnnl::memory::desc c_md({M, N}, c_f32 ? dt::f32 : dt::bf16, dnnl::memory::dims{ldc, 1});
         const std::vector<int64_t> key{dev, M, Kd, N, lda, bs0, bs1, ldc, c_f32 ? 1 : 0};
-        auto it = dnnl_prims_.find(key);
-        if (it == dnnl_prims_.end())
-        {
+        dnnl::matmul &prim = dnnl_prim(dev, key, [&] {
             dnnl::primitive_attr attr;
             attr.set_deterministic(true); // no atomic reductions: run-to-run bitwise
-            dnnl::matmul::primitive_desc pd(dnnl_eng_[static_cast<size_t>(dev)], a_md, b_md, c_md, attr);
-            it = dnnl_prims_.emplace(key, dnnl::matmul(pd)).first;
-        }
+            return dnnl::matmul(
+                dnnl::matmul::primitive_desc(dnnl_eng_[static_cast<size_t>(dev)], a_md, b_md, c_md, attr));
+        });
         dnnl::memory a_m(a_md, dnnl_eng_[static_cast<size_t>(dev)], const_cast<void *>(A));
         dnnl::memory b_m(b_md, dnnl_eng_[static_cast<size_t>(dev)], const_cast<void *>(B));
         dnnl::memory c_m(c_md, dnnl_eng_[static_cast<size_t>(dev)], C);
-        it->second.execute(dnnl_strm_[static_cast<size_t>(dev)],
-                           {{DNNL_ARG_SRC, a_m}, {DNNL_ARG_WEIGHTS, b_m}, {DNNL_ARG_DST, c_m}});
+        prim.execute(dnnl_strm_[static_cast<size_t>(dev)],
+                     {{DNNL_ARG_SRC, a_m}, {DNNL_ARG_WEIGHTS, b_m}, {DNNL_ARG_DST, c_m}});
+    }
+
+    // Primitive for `key` from the shape cache, built by make() on a miss.
+    // Attention GEMMs key on the live context length and prefill remainders on
+    // their chunk size, so the shapes are open-ended: the cache is an LRU of
+    // 1024 entries (~40 KiB of host memory each; a rebuild costs ~0.2 ms --
+    // measured). Evicting first drains the owning device's queue so no queued
+    // kernel outlives its primitive. ORACLE_GPU_DNNL_PRIM_CAP overrides the
+    // capacity (a tiny cap exercises eviction).
+    template <typename Make> dnnl::matmul &dnnl_prim(int dev, const std::vector<int64_t> &key, Make &&make)
+    {
+        static const size_t cap = [] {
+            const char *e = std::getenv("ORACLE_GPU_DNNL_PRIM_CAP");
+            return e ? std::max<size_t>(1, std::strtoull(e, nullptr, 10)) : size_t{1024};
+        }();
+        auto it = dnnl_prims_.find(key);
+        if (it != dnnl_prims_.end())
+        {
+            dnnl_lru_.splice(dnnl_lru_.begin(), dnnl_lru_, it->second.lru);
+            return it->second.prim;
+        }
+        dnnl::matmul prim = make();
+        if (dnnl_prims_.size() >= cap)
+        {
+            auto old = dnnl_prims_.find(dnnl_lru_.back());
+            qs_[static_cast<size_t>(old->second.dev)].wait();
+            dnnl_prims_.erase(old);
+            dnnl_lru_.pop_back();
+        }
+        dnnl_lru_.push_front(key);
+        return dnnl_prims_.emplace(key, DnnlPrim{std::move(prim), dnnl_lru_.begin(), dev}).first->second.prim;
     }
 
     // True int8/XMX weight-decompression matmul: y[M,N] = x_bf16[M,Kd] @
@@ -1329,25 +1370,23 @@ class SyclBackend final : public Backend
         const dnnl::memory::desc c_md({M, N}, c_f32 ? dt::f32 : dt::bf16, dnnl::memory::dims{ldc, 1});
         const dnnl::memory::desc s_md({Kd / 32, N}, dt::f16, dnnl::memory::dims{1, Kd / 32});
         const std::vector<int64_t> key{-dev - 1, M, Kd, N, ldc, c_f32 ? 1 : 0};
-        auto it = dnnl_prims_.find(key);
-        if (it == dnnl_prims_.end())
-        {
+        dnnl::matmul &prim = dnnl_prim(dev, key, [&] {
             dnnl::primitive_attr attr;
             // weight scales vary per (Kd-group-of-32, N): mask over both weight dims,
             // group size 32 on Kd (dim 0), 1 on N (dim 1). (No set_deterministic —
             // it blocks the systolic int8-decompression path.)
             attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1), {32, 1}, dt::f16);
-            dnnl::matmul::primitive_desc pd(dnnl_eng_[static_cast<size_t>(dev)], a_md, b_md, c_md, attr);
-            it = dnnl_prims_.emplace(key, dnnl::matmul(pd)).first;
-        }
+            return dnnl::matmul(
+                dnnl::matmul::primitive_desc(dnnl_eng_[static_cast<size_t>(dev)], a_md, b_md, c_md, attr));
+        });
         dnnl::memory a_m(a_md, dnnl_eng_[static_cast<size_t>(dev)], const_cast<void *>(A));
         dnnl::memory b_m(b_md, dnnl_eng_[static_cast<size_t>(dev)], const_cast<void *>(Wq8));
         dnnl::memory c_m(c_md, dnnl_eng_[static_cast<size_t>(dev)], C);
         dnnl::memory s_m(s_md, dnnl_eng_[static_cast<size_t>(dev)], const_cast<void *>(Wscale));
-        it->second.execute(dnnl_strm_[static_cast<size_t>(dev)], {{DNNL_ARG_SRC, a_m},
-                                                                  {DNNL_ARG_WEIGHTS, b_m},
-                                                                  {DNNL_ARG_DST, c_m},
-                                                                  {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, s_m}});
+        prim.execute(dnnl_strm_[static_cast<size_t>(dev)], {{DNNL_ARG_SRC, a_m},
+                                                            {DNNL_ARG_WEIGHTS, b_m},
+                                                            {DNNL_ARG_DST, c_m},
+                                                            {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, s_m}});
     }
 
     // DPAS attention for flash-tier prefill chunks (global layers, T > 1).
@@ -8594,6 +8633,35 @@ kernel void flash_partial(
         *v2 = rv2;
     }
 
+    void argmax_rows_f32(int dev, const Buf &x, int64_t rows, int64_t n, const Buf &out) override
+    {
+        if (rows < 1 || n < 1 || n > 0xFFFFFFFFLL || x.bytes < rows * n * 4 || out.bytes < rows * 8)
+        {
+            throw std::runtime_error("argmax_rows_f32: invalid shape");
+        }
+        // One work-group per row. A vocab-shard row (~0.5 MiB) that the head
+        // GEMM just wrote is L2-resident, so one Xe core scans it in a few
+        // microseconds, and a max over packed keys needs no partials pass.
+        constexpr int kArgmaxWG = 1024;
+        const float *X = as_f32(x);
+        uint64_t *O = static_cast<uint64_t *>(out.p);
+        qs_[dev].parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(rows) * kArgmaxWG, kArgmaxWG), [=](sycl::nd_item<1> it) {
+                const int64_t r = static_cast<int64_t>(it.get_group(0));
+                const float *row = X + r * n;
+                uint64_t best = 0;
+                for (int64_t i = static_cast<int64_t>(it.get_local_id(0)); i < n; i += kArgmaxWG)
+                {
+                    best = sycl::max(best, argmax_key(row[i], i));
+                }
+                best = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<uint64_t>());
+                if (it.get_local_id(0) == 0)
+                {
+                    O[r] = best;
+                }
+            });
+    }
+
   private:
     void ensure_top2(int dev)
     {
@@ -8758,7 +8826,14 @@ kernel void flash_partial(
     // no extra syncs. See dnnl_mm for the determinism contract.
     std::vector<dnnl::engine> dnnl_eng_;
     std::vector<dnnl::stream> dnnl_strm_;
-    std::map<std::vector<int64_t>, dnnl::matmul> dnnl_prims_;
+    struct DnnlPrim
+    {
+        dnnl::matmul prim;
+        std::list<std::vector<int64_t>>::iterator lru;
+        int dev;
+    };
+    std::map<std::vector<int64_t>, DnnlPrim> dnnl_prims_; // see dnnl_prim()
+    std::list<std::vector<int64_t>> dnnl_lru_;            // most recent first
     std::vector<Buf> kmat_, vmat_; // materialized K/V rows (k=v layers)
     std::vector<Buf> gsc_, gpr_;   // gemm_attention scores f32 / probs bf16
     // Scores-scratch cap: gemm_attention blocks the queries so gsc_/gpr_ never

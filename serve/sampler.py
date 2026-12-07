@@ -40,6 +40,16 @@ class Sampler:
         self.p = params
         self.rng = np.random.default_rng(params.seed)
 
+    @property
+    def plain_greedy(self) -> bool:
+        """sample() is exactly the first-max argmax of the raw logits: no
+        temperature, bias, penalty or logprobs. A device-side argmax then
+        stands in for the whole logit row (absent a grammar mask)."""
+        p = self.p
+        return (p.temperature <= 0 and not p.logit_bias and p.top_logprobs <= 0
+                and p.repeat_penalty == 1.0 and p.frequency_penalty == 0.0
+                and p.presence_penalty == 0.0)
+
     def _transformed(self, logits: np.ndarray, recent_ids: list[int],
                      mask: np.ndarray | None = None):
         """Shared filter pipeline. Returns (lg, cand, probs, kind) where lg is
@@ -79,31 +89,31 @@ class Sampler:
 
         # Candidate set. top_k<=0 means ALL tokens, exactly. The common
         # top_k=64 path only sorts 64 values; the all-token/no-top-p path needs
-        # no sort at all. We pay a full sort only when exact nucleus sampling
-        # over the full vocabulary was explicitly requested.
+        # no sort at all; exact nucleus sampling over the full vocabulary
+        # sorts values only (see _vocab_nucleus).
         k = min(p.top_k, lg.size) if p.top_k > 0 else 0
-        if k:
-            cand = np.argpartition(-lg, k - 1)[:k]
-            cl = lg[cand]
-            order = np.argsort(-cl, kind="stable")
-            cand, cl = cand[order], cl[order]
+        if not k and p.top_p < 1.0:
+            cand, cl, probs = _vocab_nucleus(lg, p.top_p)
         else:
-            cand = np.arange(lg.size)
-            cl = lg
-            if p.top_p < 1.0:
+            if k:
+                cand = np.argpartition(-lg, k - 1)[:k]
+                cl = lg[cand]
                 order = np.argsort(-cl, kind="stable")
                 cand, cl = cand[order], cl[order]
-        # drop -inf (masked) candidates
-        keep = cl > -np.inf
-        cand, cl = cand[keep], cl[keep]
+            else:
+                cand = np.arange(lg.size)
+                cl = lg
+            # drop -inf (masked) candidates
+            keep = cl > -np.inf
+            cand, cl = cand[keep], cl[keep]
+            probs = _softmax(cl) if cand.size else cl
+            if p.top_p < 1.0 and cand.size:
+                n = int(np.searchsorted(np.cumsum(probs), p.top_p) + 1)
+                cand, cl, probs = cand[:n], cl[:n], probs[:n]
         if cand.size == 0:  # fully masked: fall back to global argmax of bias'd logits
             tid = int(np.argmax(logits))
             return lg, np.array([tid]), np.array([1.0], dtype=np.float32), "masked"
 
-        probs = _softmax(cl)
-        if p.top_p < 1.0:
-            n = int(np.searchsorted(np.cumsum(probs), p.top_p) + 1)
-            cand, cl, probs = cand[:n], cl[:n], probs[:n]
         if p.min_p > 0.0:
             keep = probs >= p.min_p * probs.max()
             cand, cl = cand[keep], cl[keep]
@@ -150,6 +160,55 @@ class Sampler:
 def _softmax(x: np.ndarray) -> np.ndarray:
     e = np.exp(x - x.max())
     return e / e.sum()
+
+
+def _vocab_nucleus(lg: np.ndarray, top_p: float):
+    """Top-p over the whole vocabulary: (ids, logits, probs) of the leading
+    candidates in (logit desc, id asc) order, cut where the cumulative
+    full-vocabulary softmax first reaches top_p. Masked (-inf) and NaN
+    entries are never candidates.
+
+    Bitwise equal to stable-argsorting every logit, at ~1/8 of the cost
+    (248K stable argsort: 14 ms): only the VALUES are sorted (SIMD sort), so
+    the normalizer is summed in the same descending order and every
+    probability -- hence the cut -- is identical; the ids are then recovered
+    for just the kept prefix, boundary-value ties going to the lowest ids as
+    a stable sort orders them."""
+    finite = lg > -np.inf
+    vals = lg if finite.all() else lg[finite]
+    if vals.size == 0:
+        return np.empty(0, dtype=np.intp), vals, vals
+    desc = np.sort(vals)[::-1]
+    e = np.exp(desc - desc[0])
+    total = e.sum()
+    # cumsum is sequential, so a prefix of it is exact: widen the prefix
+    # until it reaches top_p instead of accumulating the whole tail.
+    m = 1024
+    while True:
+        cs = np.cumsum(e[:m] / total)
+        n = int(np.searchsorted(cs, top_p) + 1)
+        if n <= cs.size or m >= e.size:
+            break
+        m *= 8
+    probs = e[:n] / total
+    if n > e.size:  # rounding never reached top_p: every candidate stays
+        cand = _order_desc(lg, np.flatnonzero(finite))
+        return cand, lg[cand], probs
+    cut = desc[n - 1]
+    above = np.flatnonzero(lg > cut)
+    ties = np.flatnonzero(lg == cut)[: n - above.size]
+    cand = _order_desc(lg, np.concatenate((above, ties)))
+    return cand, lg[cand], probs
+
+
+def _order_desc(lg: np.ndarray, ids: np.ndarray) -> np.ndarray:
+    """ids ordered by (logit desc, id asc) -- a stable argsort of -lg[ids] --
+    as ONE SIMD sort of packed 64-bit keys (~10x faster). The logits must not
+    be NaN; -0.0 and +0.0 tie, as they compare equal."""
+    u = (lg[ids] + np.float32(0)).view(np.uint32).astype(np.uint64)  # -0 -> +0
+    ascending = np.where(u >> 31, ~u & 0xFFFFFFFF, u | 0x80000000)
+    keys = ((0xFFFFFFFF - ascending) << 32) | ids.astype(np.uint64)
+    return (np.sort(keys) & 0xFFFFFFFF).astype(np.intp)
 
 
 def _logsumexp(x: np.ndarray) -> np.float32:

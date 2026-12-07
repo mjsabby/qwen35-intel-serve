@@ -644,7 +644,7 @@ def _usage_with_extras(base, usages):
 
 
 def create_app(engine: Engine, tokenizer, model_id: str, defaults,
-               spec=None, draft_k: int = 4, classic=None, draft_nd: int = 4) -> FastAPI:
+               spec=None, draft_k: int = 6, classic=None, draft_nd: int = 4) -> FastAPI:
     """`spec`: optional serve.spec.SpecEngine (MTP draft, draft_k tokens/round).
     `classic`: optional serve.classic_spec.ClassicSpec (independent draft model,
     draft_nd/round). When either is set, text generation runs that speculative
@@ -1281,10 +1281,11 @@ def main():
                          "decoding (response_format and forced tool names remain "
                          "supported; media is unsupported in this mode)")
     ap.add_argument("--mtp-exact", action="store_true",
-                    help="use bitwise-neutral target verification instead of the "
-                         "faster oneDNN speculative tier")
+                    help="verify with the tiled hand-written matmuls instead of oneDNN "
+                         "(the default oneDNN verify already reproduces plain decoding "
+                         "bitwise)")
     ap.add_argument("--draft-assistant", default=None, help=argparse.SUPPRESS)
-    ap.add_argument("--draft-k", type=int, default=4, help="drafts per spec round")
+    ap.add_argument("--draft-k", type=int, default=6, help="drafts per spec round")
     ap.add_argument("--draft-model", default=None,
                     help="independent small draft model -> classic speculative decoding "
                          "(must share the target's vocab; both must fit VRAM)")
