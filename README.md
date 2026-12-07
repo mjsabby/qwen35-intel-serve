@@ -64,18 +64,25 @@ The production path is built for Battlemage `bmg-g31` and tested with two
 | Qwen3.5-0.8B | BF16 or Q8 | 1 | 262,144 |
 | Qwen3.5-2B | BF16 or Q8 | 1 | 262,144 |
 | Qwen3.5-9B | BF16 or Q8 | 1–2 | 262,144 |
-| Qwen3.6-27B | BF16 | 2 | 98,304 plain / 81,920 MTP |
+| Qwen3.6-27B | BF16 | 2 | 147,456 plain / 188,416 text-only / 155,648 MTP |
 | Qwen3.6-27B | Q8 | 1 | 16,384 |
 | Qwen3.6-27B | Q8 | 2 | 262,144 |
 | Qwen3.6-35B-A3B | Q8 | 2 | 262,144 |
 
-Those are conservative allocation plans, rounded to 16K boundaries. Pass
+Those are conservative allocation plans. BF16 plans each card from the
+checkpoint's text, vision and MTP tensor groups and keeps a 0.5 GiB reserve on
+the tightest card (8K steps); Q8 keeps 16K steps. `--no-vision` serves text only
+and gives the vision tower's ~1.2 GiB on card 0 to the context, and MTP never
+loads the tower (media is not served with speculative decoding). Pass
 `--max-seq` to select another value up to the checkpoint's advertised
 262,144-token window. BF16 35B-A3B is larger than the usable dual-B70 budget;
 Q8 is the intended configuration. The server prints measured free VRAM after
-load and prewarm. Deepest-position prewarm has been run successfully at
-98,304 for 27B BF16 plain, 81,920 for 27B BF16 MTP, 16,384 for one-card 27B
-Q8, and the full 262,144 for 35B-A3B Q8 both plain and MTP.
+load and prewarm. The 27B BF16 plans are validated on Qwen3.8-27B by sealed
+real ingests with retrieval: 188,416 text-only and 147,456 with vision both
+recover 4/4 planted facts, and MTP at 155,648 stays bitwise equal to plain
+greedy decoding on a 147K-token prompt. Deepest-position prewarm has also been
+run at 16,384 for one-card 27B Q8 and the full 262,144 for 35B-A3B Q8, plain
+and MTP.
 
 ## Build
 
@@ -114,6 +121,10 @@ source /opt/intel/oneapi/setvars.sh
 # Dual-B70 27B BF16 server; context is planned automatically.
 /home/muks/torch/bin/python -m serve.server \
   --model Qwen/Qwen3.6-27B --gpus 2 --port 8080
+
+# Same, text-only: no vision tower, largest BF16 context (188,416 on 27B).
+/home/muks/torch/bin/python -m serve.server \
+  --model Qwen/Qwen3.6-27B --gpus 2 --no-vision --port 8080
 
 # One-B70 27B mode (Q8, conservative 16K auto context).
 /home/muks/torch/bin/python -m serve.server \

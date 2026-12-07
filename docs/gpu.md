@@ -138,7 +138,10 @@ kernel and the cap disappears: a subgroup owns one column, holds it in
 trees, and never moves the state during the token loop. The scan runs as three
 kernels — `gdn_prep_qk`, `gdn_scan_cols`, `gdn_out_norm` — in the order the
 fused kernel ran the same stages. It stores the state column-major, so a tier
-must stay fixed for a model's lifetime.
+must stay fixed for a model's lifetime. The per-token gates (β and the decay)
+depend only on the token and value head, so `gdn_prep_qk` computes them once
+per (token, head) instead of in every lane of every column of the scan: same
+expressions, bitwise identical output, +6.6% on 27B pp2048.
 
 Every reduction order in every tier is fixed by the head geometry and the tier
 parameters, never by the token count, so **each scan kernel is
@@ -165,11 +168,17 @@ the checkpoint:
 full_layers × local_kv_heads × head_dim × (K+V) × sizeof(bf16)
 ```
 
-The auto planner then subtracts checkpoint residency, quantization,
-device-0 vision skew, chunk scratch, and MTP overhead from a conservative B70
-budget. Its result is a startup allocation target, not a promise that every
-possible media/prompt combination has identical headroom; the server also
-prints actual free VRAM.
+The auto planner then plans each card separately. For BF16 it reads the
+checkpoint's own tensor groups from the safetensors headers -- text weights
+split across the cards, the vision tower plus its 4096-patch scratch on device
+0 (only when vision is loaded), the MTP layer (only with MTP) -- adds chunk
+scratch and fixed overheads calibrated on 27B, keeps a 0.5 GiB reserve on the
+tightest card, and rounds down to 8K. On 27B BF16 at two cards that is
+147,456 tokens with vision, 188,416 text-only (`--no-vision`), and 155,648
+with MTP, which never loads the vision tower because media is not served with
+speculative decoding. Q8 keeps its earlier, more conservative calibration. The
+result is a startup allocation target; the server also prints actual free
+VRAM.
 
 ## Static allocation
 
@@ -231,11 +240,13 @@ vision patches and can be changed with `ORACLE_MAX_VISION_PATCHES`.
 | `--max-seq N` | allocated context |
 | `--chunk N` | maximum prefill chunk |
 | `--no-flash-prefill` | disable oneDNN/flash prefill tier |
+| `--no-vision` | text-only: skip the vision tower (~1.2 GiB more context on device 0; media is refused) |
 | `--lazy-allocations` | skip serving prewarm |
 | `--seal-allocs 0|1|2` | off, log, or abort on later GPU allocation |
 | `ORACLE_MAX_VISION_PATCHES=N` | upfront vision capacity |
 | `ORACLE_GPU_NO_DNNL=1` | diagnostic oneDNN A/B |
 | `ORACLE_GPU_NO_SDPA=1` | diagnostic: prefill attention on the GEMM tier instead of fused SDPA |
+| `ORACLE_GPU_ALLREDUCE=scatter\|bf16` | experimental cross-card exchanges (see docs/remaining-work.md); default `full` |
 | `ORACLE_GPU_MMVQ=0|1` | diagnostic Q8 decode variant pin |
 
 The additional `ORACLE_GPU_*` variables in the backend are forensic tuning
