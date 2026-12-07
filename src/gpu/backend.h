@@ -235,8 +235,11 @@ class Backend
     // what aborted a sealed long-context ingest: a short multi-token prefill
     // against a deep cache -- the prefix-reuse shape every follow-up turn of a
     // long conversation produces. The backend owns the sizing rules, so it is
-    // given the model's shape rather than a byte count.
+    // given the model's shape rather than a byte count (per-device query and
+    // KV heads and the head dim, so it can also qualify the fused prefill
+    // attention, which needs no scratch, and skip the reservations it obsoletes).
     virtual void reserve_attn_scratch(int dev, int64_t chunk, int64_t heads,
+                                      int64_t kv_heads, int64_t head_dim,
                                       int64_t max_seq) = 0;
 
     // ---- Q8_0 weight tier (serving; NOT the bf16 twin contract — a separate

@@ -67,6 +67,8 @@ The following are passing now:
 - dense and MoE text in BF16 and Q8_0;
 - one- and two-GPU tensor parallelism;
 - oneDNN/XMX prefill and fast speculative verification;
+- fused prefill attention (one oneDNN Graph SDPA partition per chunk; a
+  sealed 27B 98K ingest runs 1.72x faster than on the GEMM tier);
 - full attention plus recurrent Gated DeltaNet state;
 - packed/split experts, grouped MoE prefill, singleton fusion, and shared
   expert;
@@ -88,6 +90,7 @@ Deepest-position sealed prewarm passes at:
 | 27B BF16, 2 GPU | 98,304 | 1.88 / 3.11 GiB |
 | 27B BF16 MTP, 2 GPU | 81,920 | 1.71 / 2.94 GiB |
 | 27B BF16 MTP, 2 GPU (real 91,557-token ingest + MTP decode) | 98,304 | 0.89 / 2.12 GiB |
+| 27B BF16, 2 GPU (fused prefill attention, real 98,307-token ingest) | 98,912 | 2.00 / 3.23 GiB |
 | 35B-A3B Q8, 2 GPU | 262,144 | 10.45 / 11.63 GiB |
 | 35B-A3B Q8 MTP, 2 GPU | 262,144 | 9.74 / 10.93 GiB |
 
@@ -155,6 +158,16 @@ ingests the prompt in 107.2 s (916.7 tok/s average), recovers 4/4 needles from ~
 1376.3 / 735.5 tok/s. Decode is 18.74/18.22/17.36 tok/s at 8K/32K/64K
 and 16.43 tok/s at final depth 98,368.
 
+**With fused prefill attention (oneDNN Graph SDPA, 2026-12-07)** the same gate
+ingests in **62.5 s (1573.2 tok/s)** against 107.7 s for the GEMM tier in the
+same session: per-chunk rates 1814.9 → 1496.5 tok/s (first → second half)
+instead of 1371.6 → 729.1, the ~97K-deep chunk at 1394 instead of 559 tok/s.
+Decode is unchanged (18.24/17.39/16.43 tok/s at 32K/64K/98K), retrieval is
+4/4, the seal held, and 2.00 / 3.23 GiB stay free. Retrieval is now asked
+inside a non-thinking chat turn; `--raw-prompt` restores the old completion,
+which on Qwen3.8 is a near-tie between answering and opening a think block
+(see [VERIFICATION.md](../VERIFICATION.md)).
+
 For context, this was the depth curve before the Qwen-specific ESIMD decode
 path landed:
 
@@ -168,7 +181,9 @@ path landed:
 Prefill still exposes the full-attention O(N²) term — the Gated DeltaNet state
 is O(1) in depth — but the old decode slope was primarily an inefficient
 attention kernel, not an unavoidable limit. The new path raises final-depth
-decode from the old 11.28 tok/s near 96K to 16.43 tok/s at 98K.
+decode from the old 11.28 tok/s near 96K to 16.43 tok/s at 98K. The same was
+true of the prefill slope: the fused SDPA tier halves the second-half chunk
+cost of a 98K ingest (729 → 1497 tok/s).
 
 Still to run: 27B BF16 MTP near 81K, 27B Q8 one-card near 16K, 27B Q8 two-card
 near 262K, and 35B-A3B Q8 near 262K. Do not describe 262K as fully
@@ -481,6 +496,12 @@ multi-query decode-attention kernel for deep verify blocks, and an adaptive
 draft length. 35B-A3B MTP has not been re-measured (the snapshot on this box
 is the unsupported `qwen4_moe` architecture).
 
+The table predates the fused prefill attention. With it, the code prompt's
+greedy continuation changes at an exact logit tie (generated token 88), and
+MTP on the new text runs 45.1 / 45.7 tok/s at k=4/8 (acceptance 0.57 / 0.39);
+the other three prompts reproduce their rows within 3%, and every token is
+still bitwise equal to plain greedy.
+
 Policy:
 
 - retain 27B BF16 MTP as the throughput default;
@@ -493,9 +514,13 @@ Policy:
 path has moved the production result to 17.33 tok/s at 64K; the earlier
 98K final-policy real-ingest gate reaches 18.74/18.22/17.36/16.43 tok/s at
 8K/32K/64K/98K, with 4/4 retrieval and no post-seal allocation. Exact GQA4
-and GQA6 and the final projection policy are complete. The next work is to
-measure the configurations that reach 262K. Do not weaken deterministic
-behavior or allow post-seal growth.
+and GQA6 and the final projection policy are complete. Prefill attention at
+depth is the fused SDPA tier (98K ingest 107.7 → 62.5 s). Verify blocks at
+depth still run the decode kernel once per row, so deep verify attention
+grows with the draft length; a multi-query decode kernel that shares one K/V
+pass across the rows is the open lever there. The next work is to measure the
+configurations that reach 262K. Do not weaken deterministic behavior or allow
+post-seal growth.
 
 ## Priority 1: feature extensions
 

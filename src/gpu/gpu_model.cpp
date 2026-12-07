@@ -2833,7 +2833,9 @@ void GpuModel::prewarm_scratch()
     // reservation existed. The backend owns the per-tier sizing.
     for (int d = 0; d < g_; ++d)
     {
-        be_.reserve_attn_scratch(d, chunk_, cfg_.num_heads / g_, max_seq_);
+        be_.reserve_attn_scratch(d, chunk_, cfg_.num_heads / g_,
+                                 cfg_.num_kv_heads / g_, cfg_.head_dim,
+                                 max_seq_);
     }
 
     reset_cache();
