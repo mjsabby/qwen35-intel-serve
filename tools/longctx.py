@@ -112,6 +112,8 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--gpus", type=int, choices=(1, 2), default=2)
     ap.add_argument("--q8", action="store_true")
+    ap.add_argument("--no-vision", action="store_true",
+                    help="text-only engine (no vision tower: more room for context)")
     ap.add_argument("--chunk", type=int, default=1024)
     ap.add_argument("--max-seq", type=int, default=None)
     ap.add_argument("--target", type=int, required=True,
@@ -152,7 +154,7 @@ def main():
     t_load = time.perf_counter()
     with Engine(args.model, gpus=args.gpus, max_seq=max_seq, chunk=args.chunk,
                 q8=args.q8, prewarm=True, seal_allocations=True,
-                verbose=args.verbose) as engine:
+                verbose=args.verbose, vision=not args.no_vision) as engine:
         result["load_s"] = time.perf_counter() - t_load
         result["free_vram_after_prewarm"] = engine.free_mem()
         print(f"loaded in {result['load_s']:.1f}s; free VRAM "
@@ -200,9 +202,11 @@ def main():
         result["decode"].append({"depth": len(engine.tokens), "tok_s": rate})
         print(f"decode at final depth {len(engine.tokens)}: {rate:.2f} tok/s")
 
-        # Retrieval. Each question is asked from the full ingested cache; the
-        # engine's prefix reuse keeps the shared prompt and only re-runs the
-        # question, which is exactly what a serving prefix hit does.
+        # Retrieval. Each question is asked from the full ingested context. A
+        # Gated DeltaNet cache cannot roll back to an arbitrary position, so
+        # every question after the first resets and re-prefills the shared
+        # prompt -- exactly what a serving follow-up that diverges inside the
+        # cache costs today.
         base = list(engine.tokens)
         for k, nd in enumerate(needles):
             q = (f"\n\nQuestion: exactly what is the storage passcode for "

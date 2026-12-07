@@ -28,12 +28,14 @@ class SpecEngine:
                  max_seq: int = 65536, chunk: int = 1024, q8: bool = False,
                  fast_verify: bool = True, verbose: bool = False,
                  lib: str | None = None, prewarm: bool = True,
-                 seal_allocations: bool | int = True):
+                 seal_allocations: bool | int = True, vision: bool = False):
+        # vision defaults off: media is rejected with speculative decoding, so
+        # the tower would only cost ~1.2 GiB of device 0 that the caches can use.
         L = ctypes.CDLL(_find_lib(lib))
         L.oracle_last_error.restype = ctypes.c_char_p
         L.oracle_spec_open.restype = ctypes.c_void_p
         L.oracle_spec_open.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int,
-                                       ctypes.c_int64, ctypes.c_int64] + [ctypes.c_int] * 3
+                                       ctypes.c_int64, ctypes.c_int64] + [ctypes.c_int] * 4
         L.oracle_spec_close.argtypes = [ctypes.c_void_p]
         L.oracle_spec_vocab.restype = ctypes.c_int64
         L.oracle_spec_vocab.argtypes = [ctypes.c_void_p]
@@ -81,7 +83,7 @@ class SpecEngine:
         self.model = base_model  # uniform with Engine.model (server helpers read .model)
         self._h = L.oracle_spec_open(
             base_model.encode(), assistant_model.encode() if assistant_model else b"",
-            gpus, max_seq, chunk, int(q8), int(fast_verify), int(verbose))
+            gpus, max_seq, chunk, int(q8), int(fast_verify), int(verbose), int(vision))
         if not self._h:
             raise RuntimeError(open_error(L.oracle_last_error().decode(), max_seq))
         self.vocab = L.oracle_spec_vocab(self._h)

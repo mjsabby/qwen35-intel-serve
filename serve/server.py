@@ -836,7 +836,8 @@ def create_app(engine: Engine, tokenizer, model_id: str, defaults,
             yield s
 
     class SpecUnsupported(Exception):
-        """Media requested while serving with MTP/classic speculation."""
+        """Media this serving configuration cannot accept: speculative
+        decoding (--mtp / --draft-model), or no vision tower loaded."""
 
     def _make_gen(ids, gp, grammar=None, images=None, videos=None,
                   audios=None, tool_grammar=None):
@@ -859,6 +860,14 @@ def create_app(engine: Engine, tokenizer, model_id: str, defaults,
                 return classic_spec_stream(classic, tokenizer, ids, gp, draft_nd, grammar=g)
             from .spec import spec_stream
             return spec_stream(spec, tokenizer, ids, gp, draft_k, grammar=g)
+        # Refuse here, before the generator starts: a stream that has already
+        # sent its headers cannot turn into a 400.
+        if (images or videos) and getattr(engine, "max_vision_patches", 1) <= 0:
+            raise SpecUnsupported(
+                "image/video input is unavailable: "
+                + ("the vision tower is not loaded (server started with --no-vision)"
+                   if not getattr(engine, "vision", True)
+                   else "this checkpoint has no vision tower"))
         return stream_generate(engine, tokenizer, ids, gp, grammar=grammar or tool_grammar,
                                images=images or None, videos=videos or None,
                                audios=audios or None)
@@ -1408,10 +1417,18 @@ def _report_headroom(eng, a) -> None:
     G = 1024 ** 3
     print("[vram free after load: "
           + ", ".join(f"dev{d} {b / G:.1f} GiB" for d, b in enumerate(free)) + "]")
-    if free and min(free) < 1 * G:
-        print(f"[WARNING: only {min(free) / G:.1f} GiB free on the tightest device — a long "
-              f"prefill may still exhaust it. Lower --max-seq ({a.max_seq}) or "
-              f"--chunk ({a.chunk}), or add --q8.]", file=sys.stderr)
+    if getattr(a, "lazy_allocations", False):
+        if free and min(free) < 1 * G:
+            print(f"[WARNING: only {min(free) / G:.1f} GiB free on the tightest device — a long "
+                  f"prefill may still exhaust it. Lower --max-seq ({a.max_seq}) or "
+                  f"--chunk ({a.chunk}), or add --q8.]", file=sys.stderr)
+    elif free and min(free) < G // 4:
+        # Prewarmed and sealed: every engine buffer already exists, so what is
+        # left only has to cover the driver's own growth (kernel builds; about
+        # 60 MiB over a long 188K session).
+        print(f"[WARNING: only {min(free) / G:.2f} GiB free on the tightest device after "
+              f"prewarm; the engine is sealed, but the driver still needs some headroom. "
+              f"Lower --max-seq ({a.max_seq}) if requests start failing.]", file=sys.stderr)
 
 
 def _warmup(eng, tok, spec: bool):

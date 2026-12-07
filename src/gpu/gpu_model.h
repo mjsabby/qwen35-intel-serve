@@ -22,9 +22,13 @@ namespace gpu
 class GpuModel
 {
   public:
+    // load_vision=false leaves the vision tower (weights and patch scratch,
+    // ~1.2 GiB on device 0 for 27B) unallocated; media prompts then fail with
+    // a capability error. Recurrent-state snapshots exist only with MTP.
     GpuModel(const Config &cfg, const Weights &weights, Backend &backend,
              int64_t max_seq = 4096, int64_t chunk_size = 1024,
-             bool q8 = false, bool enable_mtp = false);
+             bool q8 = false, bool enable_mtp = false,
+             bool load_vision = true);
     ~GpuModel();
 
     const Config &config() const
@@ -201,7 +205,6 @@ class GpuModel
         Buf xn;
         Buf tmp;
         Buf red_f32;
-        Buf red2_f32;
 
         Buf q;
         Buf gate;

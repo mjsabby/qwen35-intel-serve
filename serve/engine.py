@@ -47,12 +47,13 @@ class Engine:
                  q8: bool = False, flash_prefill: bool = True,
                  verbose: bool = False, lib: str | None = None,
                  prewarm: bool = True,
-                 seal_allocations: bool | int = True):
+                 seal_allocations: bool | int = True,
+                 vision: bool = True):
         L = ctypes.CDLL(_find_lib(lib))
         L.oracle_open.restype = ctypes.c_void_p
-        # (model, gpus, max_seq, chunk, q8, flash_prefill, verbose)
+        # (model, gpus, max_seq, chunk, q8, flash_prefill, verbose, vision)
         L.oracle_open.argtypes = ([ctypes.c_char_p, ctypes.c_int, ctypes.c_int64, ctypes.c_int64]
-                                  + [ctypes.c_int] * 3)
+                                  + [ctypes.c_int] * 4)
         L.oracle_last_error.restype = ctypes.c_char_p
         L.oracle_close.argtypes = [ctypes.c_void_p]
         for name in ("oracle_vocab", "oracle_cache_len", "oracle_sliding_window"):
@@ -79,7 +80,7 @@ class Engine:
         L.oracle_max_vision_patches.argtypes = [ctypes.c_void_p]
         self._L = L
         self._h = L.oracle_open(model.encode(), gpus, max_seq, chunk, int(q8),
-                                int(flash_prefill), int(verbose))
+                                int(flash_prefill), int(verbose), int(vision))
         if not self._h:
             raise RuntimeError(open_error(L.oracle_last_error().decode(), max_seq))
         L.oracle_free_mem.restype = ctypes.c_int64
@@ -87,6 +88,7 @@ class Engine:
         self.gpus = gpus
         self.model = model
         self.max_seq = max_seq
+        self.vision = bool(vision)
         self._q8 = bool(q8)
         self.vocab = L.oracle_vocab(self._h)
         self.sliding_window = L.oracle_sliding_window(self._h)
@@ -239,6 +241,9 @@ class Engine:
         if not images and not videos:
             return self.ensure(ids)
         if self.max_vision_patches <= 0:
+            if not self.vision:
+                raise RuntimeError("vision is not loaded (engine opened with "
+                                   "--no-vision); image/video input is unavailable")
             raise RuntimeError("this checkpoint has no Qwen vision tower")
 
         if self._processor is None:

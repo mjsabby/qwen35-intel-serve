@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 from pathlib import Path
 
 
@@ -88,11 +89,36 @@ def eos_ids(model: str) -> set[int]:
 _MAX_SEQ_FLOOR = 16384
 _CONTEXT_QUANTUM = 16384
 _B70_PLANNING_BYTES = int(30.0 * 1024 ** 3)
+# BF16 plans from a per-card model calibrated on 27B (sealed prewarm, chunk
+# 1024, 2026-12-07): device memory minus a reserve left free on the tightest
+# card, planned in 8K steps.
+_B70_DEVICE_BYTES = int(31.89 * 1024 ** 3)
+_PLAN_RESERVE_BYTES = int(0.5 * 1024 ** 3)
+_BF16_QUANTUM = 8192
 
 
 def _weight_bytes(d: Path) -> int:
     """BF16 checkpoint bytes, used as a conservative residency proxy."""
     return sum(f.stat().st_size for f in d.glob("*.safetensors"))
+
+
+def _weight_groups(d: Path) -> dict[str, int]:
+    """Checkpoint tensor bytes by residency, from the safetensors headers:
+    ``text`` is sharded across the cards, ``vision`` lives on device 0 only,
+    and ``mtp`` is sharded but loaded only with MTP."""
+    out = {"text": 0, "vision": 0, "mtp": 0}
+    for f in d.glob("*.safetensors"):
+        with open(f, "rb") as fh:
+            n = struct.unpack("<Q", fh.read(8))[0]
+            header = json.loads(fh.read(n))
+        for name, t in header.items():
+            if name == "__metadata__":
+                continue
+            size = int(t["data_offsets"][1]) - int(t["data_offsets"][0])
+            group = ("vision" if name.startswith("model.visual.")
+                     else "mtp" if name.startswith("mtp.") else "text")
+            out[group] += size
+    return out
 
 
 def kv_bytes_per_token(cfg: dict, gpus: int = 2,
@@ -116,14 +142,17 @@ def kv_bytes_per_token(cfg: dict, gpus: int = 2,
 
 
 def auto_max_seq(model: str, chunk: int = 1024, spec: bool = False,
-                 q8: bool = False, gpus: int = 2) -> int:
+                 q8: bool = False, gpus: int = 2, vision: bool = True) -> int:
     """Plan the largest conservative B70 context before device allocation.
 
-    The slope is exact; static residency is estimated from checkpoint bytes,
-    tensor-parallel width, the Q8_0 storage ratio, measured vision/card skew,
-    and chunk scratch. The result is rounded down in 16K steps and capped by
-    the checkpoint's advertised 262K window. ``Engine.free_mem()`` remains the
-    authoritative post-load measurement.
+    The KV slope is exact. BF16 plans each card from the checkpoint's own
+    tensor groups -- text weights split across the cards, the vision tower and
+    its patch scratch on device 0 (only when ``vision``), the MTP layer (only
+    with ``spec``) -- plus chunk scratch and fixed overheads calibrated on 27B,
+    leaves a 0.5 GiB reserve on the tightest card, and rounds down to 8K. Q8
+    keeps its earlier, more conservative calibration. Either way the result is
+    capped by the checkpoint's advertised window, and ``Engine.free_mem()``
+    remains the authoritative post-load measurement.
     """
     try:
         d = Path(resolve_dir(model))
@@ -134,9 +163,14 @@ def auto_max_seq(model: str, chunk: int = 1024, spec: bool = False,
     slope = kv_bytes_per_token(cfg, gpus=gpus, spec=spec)
     if not slope:
         return _MAX_SEQ_FLOOR
+    cap = t.get("max_position_embeddings")
+    if not q8:
+        planned = _plan_bf16(d, t, slope, chunk=chunk, spec=spec, gpus=gpus,
+                             vision=vision)
+        return min(planned, int(cap)) if cap else planned
 
     weights = _weight_bytes(d)
-    resident = weights * (0.53125 if q8 else 1.0)
+    resident = weights * 0.53125
     per_card = resident / max(1, gpus)
     # Vision is resident on card 0. Chunk-wide activations and oneDNN working
     # sets also skew there; these calibrated allowances keep auto mode away
@@ -150,8 +184,37 @@ def auto_max_seq(model: str, chunk: int = 1024, spec: bool = False,
     available = max(0, _B70_PLANNING_BYTES - int(per_card))
     planned = (available // slope // _CONTEXT_QUANTUM) * _CONTEXT_QUANTUM
     planned = max(_MAX_SEQ_FLOOR, int(planned))
-    cap = t.get("max_position_embeddings")
     return min(planned, int(cap)) if cap else planned
+
+
+def _plan_bf16(d: Path, t: dict, slope: int, chunk: int, spec: bool,
+               gpus: int, vision: bool) -> int:
+    """BF16 context plan for the tightest card. Calibration (27B, two cards,
+    chunk 1024, sealed prewarm at 98,304): text-only static 25.51 GiB/card =
+    text/2 + chunk scratch + 0.15 GiB; vision adds its weights + 0.38 GiB of
+    4096-patch scratch on device 0; MTP adds its weights/2 + 0.22 GiB
+    (snapshots, verify capture, logits rows). Per token: the KV slope plus the
+    f32 RoPE table row and the decode score scratch."""
+    G = 1024 ** 3
+    gpus = max(1, gpus)
+    groups = _weight_groups(d)
+    hidden = int(t.get("hidden_size", 0))
+    static = groups["text"] / gpus + max(1, chunk) * hidden * 64 + 0.15 * G
+    if spec:
+        static += groups["mtp"] / gpus + 0.22 * G
+    card0 = static
+    if vision and groups["vision"]:
+        patches = int(os.environ.get("ORACLE_MAX_VISION_PATCHES", "4096") or 4096)
+        card0 += groups["vision"] + 0.38 * G * max(1, patches) / 4096
+    rp = t.get("rope_parameters") or {}
+    rotary = int(int(t.get("head_dim", 0)) *
+                 float(rp.get("partial_rotary_factor",
+                              t.get("partial_rotary_factor", 1.0))))
+    heads = int(t.get("num_attention_heads", 0)) // gpus
+    per_token = slope + rotary * 4 + heads * 8
+    available = _B70_DEVICE_BYTES - _PLAN_RESERVE_BYTES - int(max(static, card0))
+    planned = (max(0, available) // per_token // _BF16_QUANTUM) * _BF16_QUANTUM
+    return max(_MAX_SEQ_FLOOR, int(planned))
 
 
 def render(tokenizer, messages: list[dict], add_generation_prompt: bool = True,
