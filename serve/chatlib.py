@@ -97,7 +97,7 @@ _B70_DEVICE_BYTES = int(31.89 * 1024 ** 3)
 _PLAN_RESERVE_BYTES = int(0.5 * 1024 ** 3)
 _BF16_QUANTUM = 8192
 # Decode rows one batched verify-attention launch carries (SyclBackend
-# attn_rows_cap_): its probability and partial scratch scales with context.
+# attn_rows_cap_): its attention partials scale with context.
 _VERIFY_ROWS = 8
 
 
@@ -199,7 +199,8 @@ def _plan_bf16(d: Path, t: dict, slope: int, chunk: int, spec: bool,
     4096-patch scratch on device 0; MTP adds its weights/2 + 0.22 GiB
     (snapshots, verify capture, logits rows). Per token: the KV slope plus the
     f32 RoPE table row and the decode score scratch; MTP adds the batched
-    verify rows' f32 probabilities, 1024-key PV partials and tile maxima."""
+    verify rows' attention partials (one per 2048 keys deep, so 1024 covers
+    the shallower splits' fixed count)."""
     G = 1024 ** 3
     gpus = max(1, gpus)
     groups = _weight_groups(d)
@@ -219,8 +220,7 @@ def _plan_bf16(d: Path, t: dict, slope: int, chunk: int, spec: bool,
     per_token = slope + rotary * 4 + heads * 8
     if spec:
         hd = int(t.get("head_dim", 0))
-        per_token += math.ceil(heads * _VERIFY_ROWS *
-                               (4 + 4 * (hd + 2) / 1024 + 4 / 64))
+        per_token += math.ceil(heads * _VERIFY_ROWS * (hd + 2) * 4 / 1024)
     available = _B70_DEVICE_BYTES - _PLAN_RESERVE_BYTES - int(max(static, card0))
     planned = (max(0, available) // per_token // _BF16_QUANTUM) * _BF16_QUANTUM
     return max(_MAX_SEQ_FLOOR, int(planned))

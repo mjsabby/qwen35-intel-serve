@@ -3517,6 +3517,37 @@ kernel void flash_partial(
         return lanes;
     }
 
+    // The exact Qwen tier runs on the fused XMX kernel (esimd::qwen_xmx_attn)
+    // for T == 1 and for verify rows; ORACLE_QWEN_XMX=0 restores the two-phase
+    // ESIMD score/PV kernels.
+    static bool qwen_xmx_on()
+    {
+        static const bool on = [] {
+            const char *e = std::getenv("ORACLE_QWEN_XMX");
+            return !(e && e[0] == '0');
+        }();
+        return on;
+    }
+
+    // Keys per stable-softmax partial on the exact Qwen tier at M keys. The XMX
+    // kernel wants split parallelism while shallow and fewer partials deep:
+    // 512 keys below 32K, 1024 below 64K, 2048 beyond, for both geometries
+    // (measured on a 27B card from 2K to 188K; ORACLE_QWEN_XMX_SPLIT pins it).
+    // The ESIMD kernels keep their PV chunk.
+    static int qwen_split(int64_t M, int G)
+    {
+        if (!qwen_xmx_on())
+        {
+            return qwen_pv_chunk(M, G);
+        }
+        static const int split_override = [] {
+            const char *e = std::getenv("ORACLE_QWEN_XMX_SPLIT");
+            const int v = e ? std::atoi(e) : 0;
+            return v == 512 || v == 1024 || v == 2048 ? v : -1;
+        }();
+        return split_override > 0 ? split_override : (M < 32768 ? 512 : (M < 65536 ? 1024 : 2048));
+    }
+
     // GQA4 crosses the generic kernel near 96 keys. The direct
     // BF16-input/f64-output component oracle qualifies both geometries at
     // that boundary and through every production PV template.
@@ -3529,14 +3560,14 @@ kernel void flash_partial(
         return m;
     }
 
-    // Most PV partials any decode row up to max_seq keys can need: the chunk
-    // is piecewise constant in M, so the bound sits at a segment's end.
-    static int64_t qwen_pv_splits_bound(int64_t max_seq, int G)
+    // Most partials any decode row up to max_seq keys can need: the split is
+    // piecewise constant in M, so the bound sits at a segment's end.
+    static int64_t qwen_splits_bound(int64_t max_seq, int G)
     {
         int64_t most = 1;
         for (const int64_t m : {std::min<int64_t>(max_seq, 32767), std::min<int64_t>(max_seq, 65535), max_seq})
         {
-            const int64_t c = qwen_pv_chunk(m, G);
+            const int64_t c = qwen_split(m, G);
             most = std::max(most, (m + c - 1) / c);
         }
         return most;
@@ -3562,10 +3593,10 @@ kernel void flash_partial(
     // Decode attention for a block of T query rows: row t is the decode query
     // of position S0 + t against keys [0, S0 + t] -- bitwise what T separate
     // T == 1 attention() calls compute (speculative verify rows, MTP commit
-    // rows). Rows the exact Qwen ESIMD tier would take run as one multi-row
-    // launch per phase, so each K/V tile comes from DRAM once for the whole
-    // block instead of once per row; any other row takes the single-row
-    // dispatch. ORACLE_GPU_ATTN_ROWS=1 forces the per-row loop.
+    // rows). Rows the exact Qwen tier would take run as one launch, so each
+    // K/V tile comes from DRAM once for the whole block instead of once per
+    // row; any other row takes the single-row dispatch. ORACLE_GPU_ATTN_ROWS=1
+    // forces the per-row loop.
     void attention_rows(int dev, const Buf &q, const Buf &k, const Buf &v, const Buf &out, int64_t T, int64_t S0,
                         int n, int kh, int H) override
     {
@@ -3578,9 +3609,9 @@ kernel void flash_partial(
         {
             const int64_t M0 = S0 + t + 1;
             int64_t rows = tier && M0 >= qwen_esimd_min_m() ? std::min<int64_t>(T - t, attn_rows_cap_) : 1;
-            while (rows > 1 && qwen_pv_chunk(M0 + rows - 1, G) != qwen_pv_chunk(M0, G))
+            while (rows > 1 && qwen_split(M0 + rows - 1, G) != qwen_split(M0, G))
             {
-                --rows; // keep one PV chunk per launch; the rest go next
+                --rows; // keep one split size per launch; the rest go next
             }
             if (rows < 2)
             {
@@ -3598,6 +3629,11 @@ kernel void flash_partial(
     void submit_qwen_esimd_rows(int dev, const bf16 *Q, const bf16 *K, const bf16 *V, bf16 *Out, int64_t M0,
                                 int rows, int n, int G, int kh, int H)
     {
+        if (qwen_xmx_on())
+        {
+            submit_qwen_xmx(dev, Q, K, V, Out, M0, rows, n, G, kh, H);
+            return;
+        }
         constexpr int kScoreTile = 64;
         const int chunk = qwen_pv_chunk(M0, G);
         const int64_t m_max = M0 + rows - 1;
@@ -3626,12 +3662,34 @@ kernel void flash_partial(
         p.local_lanes = qwen_pv_lanes();
         esimd::qwen_gqa_scores_rows(qs_[static_cast<size_t>(dev)], p);
         esimd::qwen_gqa_pv_rows(qs_[static_cast<size_t>(dev)], p);
+        submit_rows_combine(dev, P, Out, M0, rows, n, H, ns_max, chunk);
+    }
 
-        // The single-row combine (submit_flash_decode_qwen_esimd) once per
-        // (row, head), over that row's own partial count.
+    // Exact Qwen tier on the fused XMX kernel: rows decode queries at M0..,
+    // one launch, then the stable-softmax combine. T == 1 is rows == 1.
+    void submit_qwen_xmx(int dev, const bf16 *Q, const bf16 *K, const bf16 *V, bf16 *Out, int64_t M0, int rows, int n,
+                         int G, int kh, int H)
+    {
+        const int split = qwen_split(M0, G);
+        const int64_t m_max = M0 + rows - 1;
+        const int ns_max = static_cast<int>((m_max + split - 1) / split);
+        const int64_t stride = H + 2;
+        ensure_flash_part(dev, static_cast<int64_t>(rows) * n * ns_max * stride);
+        float *P = as_f32m(flash_part_[static_cast<size_t>(dev)]);
+        esimd::QwenXmxParams p{Q, K, V, P, M0, rows, G, kh, split};
+        esimd::qwen_xmx_attn(qs_[static_cast<size_t>(dev)], p);
+        submit_rows_combine(dev, P, Out, M0, rows, n, H, ns_max, split);
+    }
+
+    // Stable-softmax combine of [rows][n][ns_max][H + 2] partials: the
+    // single-row combine (submit_flash_decode_qwen_esimd) once per (row, head),
+    // over that row's own partial count ceil((M0 + r) / chunk).
+    void submit_rows_combine(int dev, const float *P, bf16 *Out, int64_t M0, int rows, int n, int H, int ns_max,
+                             int chunk)
+    {
         const float *Pc = P;
         const int nsm = ns_max;
-        const int64_t strd = stride;
+        const int64_t strd = H + 2;
         const int64_t first = M0;
         const int chk = chunk;
         qs_[dev].submit([&](sycl::handler &h) {
@@ -3685,6 +3743,11 @@ kernel void flash_partial(
         if ((G != 4 && G != 6) || H != 256 || n != kh * G || lo != 0 || ring != 0 || kv.src != nullptr)
         {
             submit_flash_decode_best(dev, Q, K, V, Out, n, G, kh, H, M, lo, ring, kv);
+            return;
+        }
+        if (qwen_xmx_on())
+        {
+            submit_qwen_xmx(dev, Q, K, V, Out, M, 1, n, G, kh, H);
             return;
         }
         constexpr int kScoreTile = 64;
@@ -7372,25 +7435,33 @@ kernel void flash_partial(
         {
             ensure_scores(dev, std::min(chunk * heads * max_seq, kScoreGmemLimit / 4));
         }
-        // The exact Qwen ESIMD decode tier's partials and tile maxima. GQA4's
-        // PV chunk grows with depth (512 -> 1024 -> 2048 keys), so a decode
-        // needs the most partials just below a chunk switch (32K, 64K keys),
-        // not at max_seq where prewarm's decode runs. attention_rows puts up to
-        // attn_rows_cap_ verify rows' probabilities, partials and tile maxima
-        // in one launch. The bounds are final, so fit them exactly (pow2
-        // growth is for requirements that creep upward with depth).
+        // The exact Qwen decode tier's partials. Its split grows with depth
+        // (512 -> 1024 -> 2048 keys), so a decode needs the most partials just
+        // below a split change (32K, 64K keys), not at max_seq where prewarm's
+        // decode runs. attention_rows puts up to attn_rows_cap_ verify rows in
+        // one launch; the fused XMX kernel needs nothing else, the two-phase
+        // ESIMD kernels (ORACLE_QWEN_XMX=0) also need every row's f32
+        // probabilities and tile maxima. The bounds are final, so fit them
+        // exactly (pow2 growth is for requirements that creep upward).
         if (qwen_esimd_tier(heads, kv_heads, head_dim))
         {
             const int64_t rows =
                 qwen_rows_tier(heads, kv_heads, head_dim) ? std::clamp<int64_t>(decode_rows, 1, attn_rows_cap_) : 1;
             const int G = static_cast<int>(heads / kv_heads);
-            const int64_t splits = qwen_pv_splits_bound(max_seq, G);
-            const int64_t tiles = (max_seq + 63) / 64;
-            if (rows > 1)
+            const int64_t splits = qwen_splits_bound(max_seq, G);
+            if (qwen_xmx_on())
             {
-                reserve_exact(scores_scratch_, dev, rows * heads * max_seq * 4);
+                reserve_exact(flash_part_, dev, rows * heads * splits * (head_dim + 2) * 4);
             }
-            reserve_exact(flash_part_, dev, rows * heads * (splits * (head_dim + 2) + tiles) * 4);
+            else
+            {
+                const int64_t tiles = (max_seq + 63) / 64;
+                if (rows > 1)
+                {
+                    reserve_exact(scores_scratch_, dev, rows * heads * max_seq * 4);
+                }
+                reserve_exact(flash_part_, dev, rows * heads * (splits * (head_dim + 2) + tiles) * 4);
+            }
         }
     }
 
