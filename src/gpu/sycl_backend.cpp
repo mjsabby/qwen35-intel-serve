@@ -5133,40 +5133,45 @@ kernel void flash_partial(
     // round once more. Half the link bytes of the default, one exchange, and
     // symmetric -- both cards evaluate the identical expression, so they hold
     // identical bytes. Not bitwise equal to the default (the addends are
-    // pre-rounded); refereed against the f64 oracle.
+    // pre-rounded); refereed against the f64 oracle. Opt-in only
+    // (ORACLE_GPU_ALLREDUCE=bf16). The rounded partial goes to a send buffer
+    // (comm_tx_) and the peer's lands in comm_, so no allocation is read by
+    // one card while the other writes it (see allreduce_round_pair).
     void allreduce_round_pair_bf16(const Buf &src0, const Buf &src1, const Buf &dst0, const Buf &dst1, int64_t n)
     {
-        ensure_comm(n * static_cast<int64_t>(sizeof(bf16)) * 2);
+        ensure_comm(n * static_cast<int64_t>(sizeof(bf16)));
+        ensure_pair(comm_tx_, n * static_cast<int64_t>(sizeof(bf16)));
         const float *S0 = as_f32(src0);
         const float *S1 = as_f32(src1);
-        // Each comm buffer holds [local rounded | peer rounded].
-        bf16 *P0 = static_cast<bf16 *>(comm_[0].p);
-        bf16 *P1 = static_cast<bf16 *>(comm_[1].p);
+        bf16 *T0 = static_cast<bf16 *>(comm_tx_[0].p); // local rounded
+        bf16 *T1 = static_cast<bf16 *>(comm_tx_[1].p);
+        const bf16 *P0 = static_cast<const bf16 *>(comm_[0].p); // peer rounded
+        const bf16 *P1 = static_cast<const bf16 *>(comm_[1].p);
         bf16 *D0 = as_bf16m(dst0);
         bf16 *D1 = as_bf16m(dst1);
 
-        qs_[0].parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { P0[i[0]] = bf16(S0[i[0]]); });
-        qs_[1].parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { P1[i[0]] = bf16(S1[i[0]]); });
+        qs_[0].parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { T0[i[0]] = bf16(S0[i[0]]); });
+        qs_[1].parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { T1[i[0]] = bf16(S1[i[0]]); });
 
         auto b0 = qs_[0].ext_oneapi_submit_barrier();
         auto b1 = qs_[1].ext_oneapi_submit_barrier();
         auto c0 = qs_[0].submit([&](sycl::handler &h) {
             h.depends_on(b1);
-            h.memcpy(P0 + n, P1, static_cast<size_t>(n) * sizeof(bf16));
+            h.memcpy(comm_[0].p, T1, static_cast<size_t>(n) * sizeof(bf16));
         });
         auto c1 = qs_[1].submit([&](sycl::handler &h) {
             h.depends_on(b0);
-            h.memcpy(P1 + n, P0, static_cast<size_t>(n) * sizeof(bf16));
+            h.memcpy(comm_[1].p, T0, static_cast<size_t>(n) * sizeof(bf16));
         });
-        qs_[0].ext_oneapi_submit_barrier({c1}); // q0 must not clobber P0 early
+        qs_[0].ext_oneapi_submit_barrier({c1}); // q0 must not rewrite T0 early
         qs_[1].ext_oneapi_submit_barrier({c0});
 
         // Same expression on both cards: rounded-dev0 + rounded-dev1.
         qs_[0].parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
-            D0[i[0]] = bf16(static_cast<float>(P0[i[0]]) + static_cast<float>(P0[n + i[0]]));
+            D0[i[0]] = bf16(static_cast<float>(T0[i[0]]) + static_cast<float>(P0[i[0]]));
         });
         qs_[1].parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
-            D1[i[0]] = bf16(static_cast<float>(P1[n + i[0]]) + static_cast<float>(P1[i[0]]));
+            D1[i[0]] = bf16(static_cast<float>(P1[i[0]]) + static_cast<float>(T1[i[0]]));
         });
     }
 
@@ -5204,24 +5209,62 @@ kernel void flash_partial(
         // symptoms it cited (silent zeros at ~400 KB, DEVICE_LOST at 256 MB)
         // describe the one-way case, which is fine.
         //
-        // ORACLE_GPU_ALLREDUCE=scatter selects a reduce-scatter plus a bf16
-        // all-gather: 3n bytes per direction instead of 4n, half the device
-        // memory traffic, and bitwise identical (verified on 0.8B at W=2). Both
-        // of its transfers are copy-engine memcpys, so it is NOT the failure
-        // above -- but it still does not finish a 27B pp2048 run that takes
-        // ~1 minute at full width, and that remains unexplained. It is the open
-        // lead on this phase, worth ~25% of the collective.
-        static const bool full_width = [] {
+        // ORACLE_GPU_ALLREDUCE=scatter (opt-in) gives large collectives
+        // (prefill chunks) a reduce-scatter plus a bf16 all-gather: each card
+        // reduces half the elements in f32 and rounds them, then pulls back
+        // the other half. 3n bytes per direction instead of 4n and half the
+        // device-memory traffic, bitwise identical to the full-width exchange
+        // (same operands, same single rounding); decode-sized collectives (<
+        // 1 MiB) keep the single full-width exchange, whose latency the
+        // second exchange would outweigh. 27B pp2048 +7.7%.
+        //
+        // It is not the default because a 27B run still hung once (GuC job
+        // timeout, GT reset) after the deterministic trigger below was fixed.
+        // That trigger: the gather pulled each card's reduced half straight
+        // out of the peer's OUTPUT buffer while that card's own gather copy was
+        // writing the other half of the same buffer -- one allocation read by
+        // one card and written by the other at the same time -- which hung
+        // every 27B pp2048 and 0.8B at --chunk 5120. The reduced half now also
+        // goes to a send region of comm_, and the gather reads only that.
+        // =full pins the default; =bf16 selects the bf16-partial exchange (not
+        // bitwise; opt-in).
+        enum class Mode
+        {
+            Full,
+            Scatter,
+            Bf16
+        };
+        static const Mode mode = [] {
             const char *e = std::getenv("ORACLE_GPU_ALLREDUCE");
-            const bool scatter = e && std::string(e) == "scatter";
-            if (scatter)
+            if (e == nullptr || *e == '\0')
             {
-                std::fprintf(stderr,
-                             "[gpu] ORACLE_GPU_ALLREDUCE=scatter is experimental "
-                             "and has hung on 27B-scale runs\n");
+                return Mode::Full;
             }
-            return !scatter;
+            const std::string s(e);
+            if (s == "full")
+            {
+                return Mode::Full;
+            }
+            if (s == "scatter")
+            {
+                std::fprintf(stderr, "[gpu] ORACLE_GPU_ALLREDUCE=scatter is experimental (one "
+                                     "unexplained 27B GT reset)\n");
+                return Mode::Scatter;
+            }
+            if (s == "bf16")
+            {
+                return Mode::Bf16;
+            }
+            std::fprintf(stderr, "[gpu] ORACLE_GPU_ALLREDUCE=%s unknown (full|scatter|bf16); using full\n", e);
+            return Mode::Full;
         }();
+        if (mode == Mode::Bf16)
+        {
+            allreduce_round_pair_bf16(src0, src1, dst0, dst1, n);
+            return;
+        }
+        constexpr int64_t kScatterMin = int64_t{1} << 18; // f32 elements (1 MiB)
+        const bool full_width = mode == Mode::Full || n < kScatterMin;
         const int64_t split = n / 2;
         const int64_t lo0 = 0;
         const int64_t hi0 = full_width ? n : split;
@@ -5229,7 +5272,16 @@ kernel void flash_partial(
         const int64_t hi1 = n;
         const int64_t cnt0 = hi0 - lo0;
         const int64_t cnt1 = hi1 - lo1;
-        ensure_comm(std::max(cnt0, cnt1) * static_cast<int64_t>(sizeof(float)));
+        const int64_t cmax = std::max(cnt0, cnt1);
+        // scatter: comm_[d] = [peer f32 partial for d's range | d's reduced
+        // bf16 half, sent to the peer]. The gather reads the peer's send
+        // region, never its output buffer, so no allocation is read by one
+        // device while the other device writes it. Sized 4n in every mode --
+        // the scatter layout needs only 6*ceil(n/2) <= 4n bytes -- so the
+        // request grows with n and prewarm's widest chunk covers every later
+        // collective (a size that drops at the scatter threshold would let a
+        // short final chunk allocate after the seal).
+        ensure_comm(n * static_cast<int64_t>(sizeof(float)));
 
         const float *S0 = as_f32(src0);
         const float *S1 = as_f32(src1);
@@ -5238,6 +5290,9 @@ kernel void flash_partial(
 
         const float *C0 = static_cast<const float *>(comm_[0].p);
         const float *C1 = static_cast<const float *>(comm_[1].p);
+        bf16 *R0 = reinterpret_cast<bf16 *>(static_cast<float *>(comm_[0].p) + cmax);
+        bf16 *R1 = reinterpret_cast<bf16 *>(static_cast<float *>(comm_[1].p) + cmax);
+        const bool send = !full_width;
 
         // scatter: each card pulls the peer partials over its own range
         auto b0 = qs_[0].ext_oneapi_submit_barrier();
@@ -5257,11 +5312,21 @@ kernel void flash_partial(
         // dev0 local+peer, dev1 peer+local (IEEE addition commutes bitwise).
         qs_[0].parallel_for(sycl::range<1>(cnt0), [=](sycl::id<1> i) {
             const int64_t j = lo0 + static_cast<int64_t>(i[0]);
-            D0[j] = bf16(S0[j] + C0[i[0]]);
+            const bf16 r(S0[j] + C0[i[0]]);
+            D0[j] = r;
+            if (send)
+            {
+                R0[i[0]] = r;
+            }
         });
         qs_[1].parallel_for(sycl::range<1>(cnt1), [=](sycl::id<1> i) {
             const int64_t j = lo1 + static_cast<int64_t>(i[0]);
-            D1[j] = bf16(C1[i[0]] + S1[j]);
+            const bf16 r(C1[i[0]] + S1[j]);
+            D1[j] = r;
+            if (send)
+            {
+                R1[i[0]] = r;
+            }
         });
         if (full_width)
         {
@@ -5273,13 +5338,13 @@ kernel void flash_partial(
         auto e1 = qs_[1].ext_oneapi_submit_barrier();
         auto g0 = qs_[0].submit([&](sycl::handler &h) {
             h.depends_on(e1);
-            h.memcpy(D0 + lo1, D1 + lo1, static_cast<size_t>(cnt1) * sizeof(bf16));
+            h.memcpy(D0 + lo1, R1, static_cast<size_t>(cnt1) * sizeof(bf16));
         });
         auto g1 = qs_[1].submit([&](sycl::handler &h) {
             h.depends_on(e0);
-            h.memcpy(D1 + lo0, D0 + lo0, static_cast<size_t>(cnt0) * sizeof(bf16));
+            h.memcpy(D1 + lo0, R0, static_cast<size_t>(cnt0) * sizeof(bf16));
         });
-        qs_[0].ext_oneapi_submit_barrier({g1});
+        qs_[0].ext_oneapi_submit_barrier({g1}); // q0 must not rewrite R0 early
         qs_[1].ext_oneapi_submit_barrier({g0});
     }
 
@@ -6032,11 +6097,19 @@ kernel void flash_partial(
     // a subgroup's lanes read consecutive floats. The SLM tier stores it
     // row-major. The state is opaque outside these kernels, but the tier must
     // therefore stay fixed for the lifetime of a model.
-    void gdn_prep_qk(int dev, const bf16 *QKV, float *QN, float *KN, int64_t T,
-                     int nkh, int nvh, int dk, int dv)
+    //
+    // The per-token gates (beta = sigmoid(b) rounded to bf16, decay =
+    // exp(-exp(A_log) * softplus(a + dt_bias))) depend only on (t, value head),
+    // so the prep kernel computes them once into Gate[2][T][nvh] -- the same
+    // expressions the scan used to evaluate in every lane of every column
+    // (dv * 32 times per head per token) -- and the scan just loads them.
+    void gdn_prep_qk(int dev, const bf16 *QKV, const bf16 *B, const bf16 *A,
+                     const float *AL, const float *DT, float *QN, float *KN,
+                     float *Gate, int64_t T, int nkh, int nvh, int dk, int dv)
     {
         const int64_t kd_all = static_cast<int64_t>(nkh) * dk;
         const int64_t vd_all = static_cast<int64_t>(nvh) * dv;
+        const int repeat = nvh / nkh;
         const int wg = dk;
         qs_[dev].submit([&](sycl::handler &h) {
             sycl::local_accessor<float, 1> buf(dk, h);
@@ -6052,6 +6125,19 @@ kernel void flash_partial(
                     const float qscale =
                         1.0f / sycl::sqrt(static_cast<float>(dk));
 
+                    if (d < repeat)
+                    {
+                        const int vh = kh * repeat + d;
+                        const int64_t gi = t * static_cast<int64_t>(nvh) + vh;
+                        const float bv = static_cast<float>(B[gi]);
+                        Gate[gi] = static_cast<float>(
+                            bf16(1.0f / (1.0f + sycl::exp(-bv))));
+                        const float av = static_cast<float>(A[gi]) + DT[vh];
+                        const float softplus =
+                            av > 20.0f ? av : sycl::log(1.0f + sycl::exp(av));
+                        Gate[T * static_cast<int64_t>(nvh) + gi] =
+                            sycl::exp(-sycl::exp(AL[vh]) * softplus);
+                    }
                     // q: sum of bf16-rounded squares, halving tree, then the
                     // bf16 normalize-and-scale the fused kernel applied.
                     const float q = static_cast<float>(row[kh * dk + d]);
@@ -6101,10 +6187,9 @@ kernel void flash_partial(
 
     // RPL = dk / kSG state rows per lane, CPW columns (subgroups) per group.
     template <int RPL, int CPW>
-    void gdn_scan_cols(int dev, const bf16 *QKV, const bf16 *B, const bf16 *A,
-                       const float *AL, const float *DT, const float *QN,
-                       const float *KN, float *State, float *Raw, int64_t T,
-                       int nkh, int nvh, int dk, int dv)
+    void gdn_scan_cols(int dev, const bf16 *QKV, const float *Gate,
+                       const float *QN, const float *KN, float *State,
+                       float *Raw, int64_t T, int nkh, int nvh, int dk, int dv)
     {
         const int64_t kd_all = static_cast<int64_t>(nkh) * dk;
         const int64_t vd_all = static_cast<int64_t>(nvh) * dv;
@@ -6139,19 +6224,9 @@ kernel void flash_partial(
                         {
                             const float *qn = QN + (t * nkh + kh) * dk;
                             const float *kn = KN + (t * nkh + kh) * dk;
-                            const float bv = static_cast<float>(
-                                B[t * static_cast<int64_t>(nvh) + vh]);
-                            const float beta = static_cast<float>(
-                                bf16(1.0f / (1.0f + sycl::exp(-bv))));
-                            const float av =
-                                static_cast<float>(
-                                    A[t * static_cast<int64_t>(nvh) + vh]) +
-                                DT[vh];
-                            const float softplus =
-                                av > 20.0f ? av
-                                           : sycl::log(1.0f + sycl::exp(av));
-                            const float decay =
-                                sycl::exp(-sycl::exp(AL[vh]) * softplus);
+                            const int64_t gi = t * static_cast<int64_t>(nvh) + vh;
+                            const float beta = Gate[gi];
+                            const float decay = Gate[T * static_cast<int64_t>(nvh) + gi];
 
                             float acc = 0.0f;
 #pragma unroll
@@ -6476,43 +6551,40 @@ kernel void flash_partial(
         {
             const int64_t qk = T * static_cast<int64_t>(nkh) * dk * 4;
             const int64_t raw = T * static_cast<int64_t>(nvh) * dv * 4;
+            const int64_t gate = 2 * T * static_cast<int64_t>(nvh) * 4;
             if (gdn_qn_.size() < devs_.size())
             {
                 gdn_qn_.resize(devs_.size());
                 gdn_kn_.resize(devs_.size());
                 gdn_raw_.resize(devs_.size());
+                gdn_gate_.resize(devs_.size());
             }
             const size_t sd = static_cast<size_t>(dev);
             ensure_bytes(dev, gdn_qn_[sd], qk);
             ensure_bytes(dev, gdn_kn_[sd], qk);
             ensure_bytes(dev, gdn_raw_[sd], raw);
+            ensure_bytes(dev, gdn_gate_[sd], gate);
             const bf16 *QKV = as_bf16(qkv_bf16);
             float *QN = as_f32m(gdn_qn_[sd]);
             float *KN = as_f32m(gdn_kn_[sd]);
             float *RAW = as_f32m(gdn_raw_[sd]);
-            gdn_prep_qk(dev, QKV, QN, KN, T, nkh, nvh, dk, dv);
-            const bf16 *Bb = as_bf16(beta_bf16);
-            const bf16 *Ab = as_bf16(a_bf16);
-            const float *AL = as_f32(A_log_f32);
-            const float *DT = as_f32(dt_bias_f32);
+            float *GATE = as_f32m(gdn_gate_[sd]);
+            gdn_prep_qk(dev, QKV, as_bf16(beta_bf16), as_bf16(a_bf16), as_f32(A_log_f32),
+                        as_f32(dt_bias_f32), QN, KN, GATE, T, nkh, nvh, dk, dv);
             float *St = as_f32m(state_f32);
             switch (dk / kSG)
             {
             case 1:
-                gdn_scan_cols<1, kGdnCols>(dev, QKV, Bb, Ab, AL, DT, QN, KN,
-                                           St, RAW, T, nkh, nvh, dk, dv);
+                gdn_scan_cols<1, kGdnCols>(dev, QKV, GATE, QN, KN, St, RAW, T, nkh, nvh, dk, dv);
                 break;
             case 2:
-                gdn_scan_cols<2, kGdnCols>(dev, QKV, Bb, Ab, AL, DT, QN, KN,
-                                           St, RAW, T, nkh, nvh, dk, dv);
+                gdn_scan_cols<2, kGdnCols>(dev, QKV, GATE, QN, KN, St, RAW, T, nkh, nvh, dk, dv);
                 break;
             case 4:
-                gdn_scan_cols<4, kGdnCols>(dev, QKV, Bb, Ab, AL, DT, QN, KN,
-                                           St, RAW, T, nkh, nvh, dk, dv);
+                gdn_scan_cols<4, kGdnCols>(dev, QKV, GATE, QN, KN, St, RAW, T, nkh, nvh, dk, dv);
                 break;
             case 8:
-                gdn_scan_cols<8, kGdnCols>(dev, QKV, Bb, Ab, AL, DT, QN, KN,
-                                           St, RAW, T, nkh, nvh, dk, dv);
+                gdn_scan_cols<8, kGdnCols>(dev, QKV, GATE, QN, KN, St, RAW, T, nkh, nvh, dk, dv);
                 break;
             default:
                 throw std::runtime_error("gdn_recurrent: unreachable rows/lane");
@@ -8993,12 +9065,18 @@ kernel void flash_partial(
 
     void ensure_comm(int64_t bytes)
     {
-        if (comm_.size() < devs_.size())
+        ensure_pair(comm_, bytes);
+    }
+
+    // Grow a per-device buffer set (one allocation per card) to `bytes`.
+    void ensure_pair(std::vector<Buf> &bufs, int64_t bytes)
+    {
+        if (bufs.size() < devs_.size())
         {
-            comm_.resize(devs_.size());
+            bufs.resize(devs_.size());
         }
         bool grow = false;
-        for (auto &c : comm_)
+        for (auto &c : bufs)
         {
             grow |= c.bytes < bytes;
         }
@@ -9009,13 +9087,13 @@ kernel void flash_partial(
         sync_all(); // never free a comm buffer still referenced by in-flight ops
         for (int d = 0; d < static_cast<int>(devs_.size()); ++d)
         {
-            if (comm_[static_cast<size_t>(d)].bytes < bytes)
+            if (bufs[static_cast<size_t>(d)].bytes < bytes)
             {
-                if (comm_[static_cast<size_t>(d)])
+                if (bufs[static_cast<size_t>(d)])
                 {
-                    release(comm_[static_cast<size_t>(d)]);
+                    release(bufs[static_cast<size_t>(d)]);
                 }
-                comm_[static_cast<size_t>(d)] = alloc(d, bytes);
+                bufs[static_cast<size_t>(d)] = alloc(d, bytes);
             }
         }
     }
@@ -9091,6 +9169,7 @@ kernel void flash_partial(
     std::vector<sycl::queue> qs_;
     std::vector<Buf> ids_;
     std::vector<Buf> comm_;
+    std::vector<Buf> comm_tx_; // bf16-partial all-reduce: each card's send half
     std::vector<Buf> scores_scratch_;                        // per-device gmem scores (large-S attention)
     std::vector<Buf> flash_part_;                            // flash-decode split-K partials [n,nsplit,H+2]
     std::vector<std::shared_ptr<sycl::kernel>> ocl_kernels_; // variant-7 OpenCL flash partial
@@ -9108,6 +9187,7 @@ kernel void flash_partial(
     int gdn_lpd_ = 4;                // SLM GDN scan lanes per output column (1|2|4|8)
     int gdn_tier_ = 2;               // 0 device-memory reference, 1 SLM, 2 column-parallel
     std::vector<Buf> gdn_qn_, gdn_kn_, gdn_raw_; // column-tier stage buffers
+    std::vector<Buf> gdn_gate_;                  // column tier: [beta | decay] per (t, value head)
     std::vector<Buf> top2_;
     // Fused XMX flash attention (k=v global prefill): K'/V'^T key-slab
     // (bounded, ORACLE_FUSED_SLAB keys) + per-row (O, m, l) running state

@@ -3,11 +3,23 @@
 // Build:  icpx -fsycl -O2 tools/repro_scatter_stall.cpp -o /tmp/repro
 // Run:    /tmp/repro [n_elements] [reps]
 //
-// Reproduces the full sequence ORACLE_GPU_ALLREDUCE=scatter performs: an f32
+// UPDATE (2026-12-07). On the current stack (UR Level-Zero V2 adapter) this
+// file no longer stalls at any size or rep count, and the engine's stall had
+// a different, deterministic trigger it never modeled: the gather pulled each
+// card's reduced half straight out of the peer's OUTPUT buffer while that
+// card's own gather copy was writing the other half of the same buffer -- one
+// allocation read by one card and written by the other at the same time. That
+// hung every 27B pp2048 (and 0.8B at --chunk 5120) with a GuC job timeout and
+// GT reset. The engine now stages the reduced half in a separate send region,
+// which fixed both repros, but one later 27B run still hit a GT reset, so
+// ORACLE_GPU_ALLREDUCE=scatter stays opt-in; see
+// SyclBackend::allreduce_round_pair. The history below is kept as found.
+//
+// Reproduces the full sequence ORACLE_GPU_ALLREDUCE=scatter performed: an f32
 // scatter pull, a fused add+round kernel, then a bf16 gather pull, both
 // directions, repeated. No model, no oneDNN, ~90 lines.
 //
-// What it shows (2x Arc Pro B70, oneAPI 2026.0, driver 1.15.38646):
+// What it showed (2x Arc Pro B70, oneAPI 2026.0, driver 1.15.38646):
 //
 //   n=1048576  1 rep  : STALLS      n=1048576  8 reps : ok
 //   n=5242880  1 rep  : STALLS      n=5242880  8 reps : ok
