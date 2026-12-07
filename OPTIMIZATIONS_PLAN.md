@@ -140,7 +140,7 @@
 
 ### Phase 2 — Long-Context Prefill & Free VRAM (`5D-GQA oneDNN Graph SDPA`) *(4.8×–5.5× Attention + −768 MiB/card)*
 
-- [ ] **2.1 Implement 5D-GQA oneDNN Graph FlashAttention-2 (`micro_sdpa`) for prefill**
+- [x] **2.1 Implement 5D-GQA oneDNN Graph FlashAttention-2 (`micro_sdpa`) for prefill**
   - **Target:** `src/gpu/sycl_backend.cpp:1372-1571`, `CMakeLists.txt` (link `dnnl_graph` / verify symbols in `libdnnl.so.3`)
   - **Change:** Map existing zero-copy `[T, 12, 256]` Q and `[S, 2, 256]` K/V buffers as 5D-GQA `[1, 2, 6, T, 256] × [1, 2, 1, S, 256]` into a single compiled oneDNN Graph SDPA partition. For chunked prefill at depth `S0 > 0`, split into unmasked prefix `[0, S0)` + causal suffix `[S0, S0+T)` with `SoftMax keep_stats=true` and fuse outputs in one small online-LSE merge kernel.
   - **Expected:**
@@ -149,13 +149,19 @@
     - `T=2048 @ S=64K` (16L): **`1,521 → 319 ms`** (**4.77×**, saves 1.20 s/chunk!)
     - 98K full ingest: `105 s → ~59 s` (`932 → ~1,670 tok/s`) from SDPA alone.
   - **Gate:** Max diff ≤ `2e-3` (1 BF16 ULP) vs f64 oracle; 4/4 needles recovered on 98K `tools/longctx.sh` under seal mode 2.
-  - **Result:** _TBD_
+  - **Result:** ✅ `SyclBackend::graph_sdpa` runs every causal prefill chunk as one fused partition. The prefix/suffix split + LSE merge proved **unnecessary**: a bottom-right causal mask (`row + L − T ≥ col`, `GenIndex` ops with `L`/`T` as runtime host scalars) serves a chunk at any depth in one kernel. `libdnnl.so.3` already exports the graph API (no CMake change). Compiled partitions live in an LRU (1024, ~72 KiB host each); a new `(T, L)` compiles in 0.3–4 ms, a new kernel variant JITs once per machine (~0.3 s, then the driver's disk cache). **Zero allocator calls** at compile/execute (the graph allocator aborts under seal mode 2 if that ever changes); if the partition can't be built, `gemm_attention` remains (`ORACLE_GPU_NO_SDPA=1` is the A/B control). **Gates passed:**
+    - Component vs f64 (27B per-card geometry, flat/peaky/spiky scores, depth 0–16K): max error **7.9e-3** (½ bf16 ulp at \|out\| 2–4 — the plan's absolute `2e-3` is below output rounding at that magnitude) vs **1.4e-2** for a host replay of the GEMM tier's quantization points; mean error lower in 7/7 cases, max in 6/7; rerun bitwise.
+    - 0.8B all-position logits vs the f64 oracle (384 real tokens): mean \|d\| 0.02395 / 0.02382 at chunk 64 / 1024 vs 0.02379 / 0.02375 (GEMM tier), argmax 377/384 for both at chunk 64; reruns and the LRU-eviction path bitwise.
+    - 27B, two cards, **sealed 98,307-token ingest: 107.7 s → 62.5 s (912.6 → 1,573.2 tok/s, 1.72×)** in one session; second-half chunks 729 → 1,497 tok/s (2.05×), the ~97K-deep chunk 559 → 1,394 tok/s (2.49×); **4/4 needles on both paths**; decode unchanged (16.30 vs 16.43 tok/s at 98K).
+    - Standalone `T=1024 @ L=98K`: 15.5 ms/layer (79 TF/s useful) vs 70 ms; pp512/2048/8192 at max-seq 16K: **+1.5% / +2.7% / +5.1%** (attention is ~5% of a shallow prefill); README rows: pp512 1,605 → 1,648, pp2048 1,919 → 1,984, **pp65,536 1,183 → 1,809 tok/s (+53%)**, free at 64K +0.41 GiB/card.
+    - MTP gate still PASSES bitwise (4 prompts × k∈{4,8} × 3 paths, 144/144); live API suite 65/65 on 27B MTP. The code prompt's greedy text now changes at an exact logit tie (generated token 88), so its MTP rate on the new text is 45.1 / 45.7 tok/s at k=4/8; the other prompts reproduce Phase 1 within 3%.
+    - The retrieval probe itself needed a fix: Qwen3.8 asked as a raw completion often opens a think block, a near-tie that scored the GEMM tier 1/4 vs 4/4; `tools/longctx.py` now asks inside a non-thinking chat turn (`--raw-prompt` keeps the old form), where both score 4/4 with identical answers.
 
-- [ ] **2.2 Reclaim `gemm_attention` scratch reservations (`gsc_`, `gpr_`, `scores_scratch_`)**
+- [x] **2.2 Reclaim `gemm_attention` scratch reservations (`gsc_`, `gpr_`, `scores_scratch_`)**
   - **Target:** `src/gpu/sycl_backend.cpp:1459,6805-6831,8730-8792`
   - **Change:** Once 5D-GQA Graph SDPA handles prefill and ESIMD handles decode/verify, drop the `128 + 64 + 256 = 448 MiB` (up to `768 MiB`) per-card pre-reserved score/prob surfaces on Qwen paths (keep lazy fallback only if `--no-flash-prefill`).
   - **Expected:** **+448–768 MiB/card VRAM freed** (+14K–24K BF16 context tokens!).
-  - **Result:** _TBD_
+  - **Result:** ✅ `reserve_attn_scratch` builds the widest SDPA partition at prewarm; when it builds, `gsc_`/`gpr_` (192 MiB/card) are not reserved, and a sealed backend falls back to the allocation-free streaming kernel (not `gemm_attention`) for any shape SDPA can't build. With the fast-prefill tier on, no `T > 1` chunk reaches `attn_core`'s global scores, so `scores_scratch_` is sized for the decode tiers (`heads × max_seq` f32: 8 MiB at 98K) instead of the 256-MiB ceiling; `--no-flash-prefill` keeps the old reservation. **Measured +0.40 GiB free per card at 98K** (1.60 / 2.83 → 2.00 / 3.23 GiB, ≈ +13K BF16 KV tokens); the same-session `ORACLE_GPU_NO_SDPA=1` run keeps the scores cut (1.84 / 3.07).
 
 ---
 
@@ -335,9 +341,9 @@ Update **Actual** as phases are checked off:
 
 | Metric | Baseline (`06e3fe1`) | Pure-BF16 Target (Phases 1–6) | Stretch Target (+Phase 7) | Actual (Validated) |
 |---|---:|---:|---:|---:|
-| **Prefill `T=2048`** | `1,926 tok/s` (`1.06 s`) | **`3,800–4,400 tok/s`** | **`5,500–7,000 tok/s`** (INT8 XMX) | _pending_ |
-| **Prefill `98K` real ingest** | `932 tok/s` (`105 s`) | **`2,500–2,900 tok/s`** (`34–39 s`) | **`3,500+ tok/s`** (`<28 s`) | _pending_ |
+| **Prefill `T=2048`** | `1,926 tok/s` (`1.06 s`) | **`3,800–4,400 tok/s`** | **`5,500–7,000 tok/s`** (INT8 XMX) | `1,984 tok/s` (Ph 2, +3%; `T=65,536`: `1,183 → 1,809 tok/s`) |
+| **Prefill `98K` real ingest** | `932 tok/s` (`105 s`) | **`2,500–2,900 tok/s`** (`34–39 s`) | **`3,500+ tok/s`** (`<28 s`) | **`1,573 tok/s` (`62.5 s`), sealed, 4/4 needles (Ph 2; same-session baseline `913 tok/s`, `107.7 s`)** |
 | **Plain `T=1` decode (`512`/`2K`)** | `19.2 tok/s` (`52.1 ms`) | **`20.0–20.6 tok/s`** | **`~24 tok/s`** (`BF12`) | _pending_ |
 | **Speculative decode (code/edit, shallow)** | `33–40 tok/s` (divergent) | **`55–71 tok/s` (bit-exact)** | **`80–100+ tok/s`** (shortlist+tree) | **`55.5` code / `55.3` reasoning / `68.1` edit / `35.2` prose, bit-exact (k=6, Ph 1)** |
 | **Speculative decode (`98K` context)** | `24.1 tok/s` (synth) | **`35–40 tok/s`** (Ph 1) | **`55–68 tok/s`** (7.1+7.2) | **`32.0 tok/s` @ 91.5K real prompt, bit-exact (Ph 1)** |
-| **Max Context (2× 32 GiB, sealed)** | `98K` auto (`147K` max) | **`188K–210K` pure BF16** | **`262,144`** (FP8 KV or `BF12`) | _pending_ |
+| **Max Context (2× 32 GiB, sealed)** | `98K` auto (`147K` max) | **`188K–210K` pure BF16** | **`262,144`** (FP8 KV or `BF12`) | _pending_ (Ph 2.2 freed `+0.40 GiB`/card ≈ `+13K` tokens; planner unchanged) |
