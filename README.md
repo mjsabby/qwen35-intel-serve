@@ -21,7 +21,8 @@ the serving path.
 - True one- or two-GPU tensor parallelism: vocab, heads, dense FFNs, experts,
   KV caches, and the MTP layer are sharded. Cross-card reductions use
   deterministic device-to-device copies and local reductions.
-- oneDNN/XMX prefill and speculative verification where it wins; custom SYCL
+- oneDNN/XMX prefill (with fused oneDNN Graph SDPA prefill attention) and
+  speculative verification where it wins; custom SYCL
   GEMV, attention, Gated DeltaNet, MoE, and Q8 kernels for the latency-bound
   paths where it does not.
 - Full-attention KV caches plus constant-size recurrent Gated DeltaNet state.
@@ -236,9 +237,9 @@ Measured on 2× B70, oneDNN enabled, strict allocation sealing:
 
 | model/mode | prompt | prefill | decode | acceptance | free VRAM |
 |---|---:|---:|---:|---:|---:|
-| 27B BF16 plain | synthetic T=512 | 1618.5 tok/s | **19.20 tok/s** | — | 4.93 / 6.16 GiB |
-| 27B BF16 plain | synthetic T=2048 | 1912.2 tok/s | **19.17 tok/s** | — | 4.93 / 6.16 GiB |
-| 27B BF16 plain | synthetic T=65,536 | 1183.0 tok/s | **17.33 tok/s** | — | 2.62 / 3.85 GiB |
+| 27B BF16 plain | synthetic T=512 | 1647.9 tok/s | **19.20 tok/s** | — | 4.93 / 6.16 GiB |
+| 27B BF16 plain | synthetic T=2048 | 1983.6 tok/s | **19.17 tok/s** | — | 4.93 / 6.16 GiB |
+| 27B BF16 plain | synthetic T=65,536 | 1808.8 tok/s | **17.33 tok/s** | — | 3.03 / 4.26 GiB |
 | 27B Q8 plain | synthetic T=512 | 1050.0 tok/s | 26.9 tok/s | — | 16.48 / 17.71 GiB |
 | 27B Q8 plain | synthetic T=2048 | 1459.6 tok/s | 29.8 tok/s | — | 16.48 / 17.71 GiB |
 | 9B BF16, 1 GPU | synthetic T=128 | 717.2 tok/s | 30.2 tok/s | — | 13.45 GiB |
@@ -254,7 +255,12 @@ These are batch-1 serving numbers, not isolated kernel timings. Prompt
 content and length affect both attention cost and MTP acceptance; the short
 real-chat rows are dominated by fixed per-request cost and are not comparable
 to the pp512/pp2048 rows. The MTP and 35B-A3B rows predate the Gated DeltaNet
-scan rewrite and understate current prefill.
+scan rewrite and understate current prefill. The first three rows' prefill
+and free-VRAM columns were re-measured after prefill attention moved to one
+fused oneDNN Graph SDPA kernel per chunk (T=65,536: 1183.0 → 1808.8 tok/s);
+their decode path did not change, so the decode column keeps the comparison
+runs' values. A sealed 98,304-token real ingest now takes 62.5 s instead of
+107.7 s ([VERIFICATION.md](VERIFICATION.md)).
 
 [docs/comparison.md](docs/comparison.md) is the head-to-head against the two
 other B70 Qwen engines on this box and against llama.cpp's SYCL backend, all

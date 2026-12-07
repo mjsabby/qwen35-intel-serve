@@ -78,6 +78,33 @@ needles from ~19K, ~39K, ~59K and ~79K. The first/second-half chunk rates are
 1.60 / 2.83 GiB free. This run qualifies the final exact-GQA6 ESIMD and
 oneDNN projection policy together.
 
+Prefill attention then moved to one fused oneDNN Graph SDPA partition per
+chunk ([docs/gpu.md](docs/gpu.md), "Prefill attention"), gated at three
+levels against the GEMM tier it replaces (`ORACLE_GPU_NO_SDPA=1`):
+
+| gate | fused SDPA | GEMM tier |
+|---|---:|---:|
+| component, f64 attention reference, 27B per-card geometry (12 Q / 2 KV heads, H=256), flat/peaky/spiky scores, depth 0–16K: max abs error over 7 cases | 7.9e-3 | 1.4e-2 |
+| same: lower mean / lower max error, of 7 cases | 7 / 6 | 0 / 1 |
+| 0.8B all-position logits vs the f64 oracle, 384 real tokens, chunk 64 / 1024: mean abs | 0.02395 / 0.02382 | 0.02379 / 0.02375 |
+| same: argmax agreement, chunk 64 / 1024 | 377 / 377 of 384 | 377 / 378 of 384 |
+| rerun vs rerun (component and 0.8B) | bitwise identical | bitwise identical |
+| 27B two cards, sealed 98,307-token ingest | **62.5 s (1573.2 tok/s)** | 107.7 s (912.6 tok/s) |
+| same: per-chunk rate, first half → second half | 1814.9 → 1496.5 tok/s | 1371.6 → 729.1 tok/s |
+| same: needles recovered | 4/4 | 4/4 |
+| same: decode at 32K / 64K / 98K | 18.24 / 17.39 / 16.43 tok/s | 18.09 / 17.23 / 16.30 tok/s |
+| same: free VRAM after prewarm | 2.00 / 3.23 GiB | 1.84 / 3.07 GiB |
+
+The 7.9e-3 maximum is half a bf16 ulp at the outputs' 2–4 magnitude, i.e.
+output rounding; the component GEMM-tier column replays that tier's
+quantization points (f32 scores, bf16 probabilities, one bf16 output round)
+on the host. The 98K rows ran back to back in one session. Retrieval is
+now asked inside a non-thinking chat turn (`tools/longctx.py`; `--raw-prompt`
+keeps the old completion): Qwen3.8 asked as a raw completion often opens a
+think block before answering, which made the old 48-token probe a near-tie on
+its first token -- the same GEMM-tier build scored 1/4 that way while the
+fused tier scored 4/4, and both score 4/4 in the chat frame.
+
 At depth 2048, the new path and the previous production decode path select
 the same token; mean/p99/max absolute logit differences are
 0.0109/0.0391/0.125. Two independent runs of the new path are bitwise

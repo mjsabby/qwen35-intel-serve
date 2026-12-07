@@ -82,6 +82,41 @@ eligible work to oneDNN/XMX. MoE prefill groups selected rows by expert;
 singleton experts share one batched kernel rather than rereading each expert
 matrix separately.
 
+### Prefill attention
+
+Every prefill chunk (`T > 1`) of a full-attention layer runs one fused
+oneDNN Graph SDPA partition — oneDNN's `micro_sdpa` flash kernel: QKᵀ, the
+causal mask, softmax and PV in one launch, with no score table in memory.
+GQA is expressed in five dimensions so the existing buffers map with zero
+copies (`[1, kh, G, T, H]` over the `[T, n, H]` queries and output,
+`[1, kh, 1, L, H]` over the `[S, kh, H]` cache), and the chunk's causal bound
+`row + L − T ≥ col` is built from `GenIndex` ops with `L` and `T` passed as
+runtime scalars, so one partition serves a chunk at any depth. Compiled
+partitions are cached per shape (an LRU): a new shape compiles in under a
+millisecond once its kernel variant exists, and a new variant JITs once per
+machine (about 0.3 s; the driver keeps it in its on-disk cache). The
+partition allocates no device memory; its allocator hook aborts under seal
+mode 2 if a future oneDNN starts to.
+
+On 27B at two cards a 1024-token chunk at depth 97K takes 15.5 ms per layer
+instead of 70 ms, and a sealed 98,304-token ingest drops from 107.5 s to
+62.9 s. Against an f64 attention reference its output error is equal to or
+lower than the GEMM tier's, and it is deterministic run to run.
+
+The previous tier, `gemm_attention` (per-head oneDNN QKᵀ into an f32 score
+table, a softmax kernel, bf16 probabilities, PV), remains the fallback and the
+A/B control (`ORACLE_GPU_NO_SDPA=1`). Because the fused tier needs no
+scratch, prewarm no longer reserves the GEMM tier's score/probability
+surfaces (192 MiB per card), and the decode tiers' global score scratch is
+sized to `heads × max_seq` rather than the 256-MiB ceiling of the non-flash
+prefill path: together 0.40 GiB more free memory per card at 98K. If the
+partition cannot be built at prewarm, the backend reserves for the GEMM tier
+as before.
+
+Speculative verify blocks and MTP commits do not use this tier: they run the
+`T == 1` decode kernel row by row, which is what keeps greedy MTP bitwise equal
+to plain decoding.
+
 ### Gated DeltaNet scan
 
 Three of every four layers are linear-attention layers, so the recurrent scan
@@ -200,6 +235,7 @@ vision patches and can be changed with `ORACLE_MAX_VISION_PATCHES`.
 | `--seal-allocs 0|1|2` | off, log, or abort on later GPU allocation |
 | `ORACLE_MAX_VISION_PATCHES=N` | upfront vision capacity |
 | `ORACLE_GPU_NO_DNNL=1` | diagnostic oneDNN A/B |
+| `ORACLE_GPU_NO_SDPA=1` | diagnostic: prefill attention on the GEMM tier instead of fused SDPA |
 | `ORACLE_GPU_MMVQ=0|1` | diagnostic Q8 decode variant pin |
 
 The additional `ORACLE_GPU_*` variables in the backend are forensic tuning

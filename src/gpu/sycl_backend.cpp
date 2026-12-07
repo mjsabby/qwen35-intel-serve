@@ -20,16 +20,22 @@
 // dnnl_sycl.hpp requires dnnl.hpp first; keep this pair in dependency order.
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_sycl.hpp>
+#include <oneapi/dnnl/dnnl_graph.hpp>
+#include <oneapi/dnnl/dnnl_graph_sycl.hpp>
 // clang-format on
 #endif
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <execinfo.h> // backtrace() for the post-load allocation seal
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 
@@ -42,6 +48,41 @@ namespace
 {
 
 using bf16 = sycl::ext::oneapi::bfloat16;
+
+#if ORACLE_GPU_DNNL
+// oneDNN Graph allocator hooks are plain C callbacks without user data, so the
+// seal mode they enforce is process-wide (SyclBackend::seal_allocs sets it).
+// The SDPA partition makes no allocator calls at compile or execute
+// (measured); these exist so a oneDNN that starts allocating fails loudly
+// under the seal instead of growing device memory behind the engine's back.
+std::atomic<int> g_graph_seal{0};
+
+void *graph_alloc(size_t size, size_t /*alignment*/, const void *dev, const void *ctx)
+{
+    const int mode = g_graph_seal.load();
+    if (mode != 0)
+    {
+        std::fprintf(stderr, "[seal] POST-LOAD oneDNN Graph alloc: %zu B\n", size);
+        if (mode == 2)
+        {
+            std::fprintf(stderr, "[seal] ABORT: allocation after load-seal (mode 2)\n");
+            std::abort();
+        }
+    }
+    return sycl::malloc_device(size, *static_cast<const sycl::device *>(dev),
+                               *static_cast<const sycl::context *>(ctx));
+}
+
+void graph_free(void *p, const void * /*dev*/, const void *ctx, void *event)
+{
+    if (event != nullptr)
+    {
+        static_cast<sycl::event *>(event)->wait();
+    }
+    sycl::free(p, *static_cast<const sycl::context *>(ctx));
+}
+#endif
+
 constexpr int kWG = 256; // work-group size (8 subgroups of 32)
 constexpr int kSG = 32;  // subgroup size used for dot reductions
 
@@ -1100,6 +1141,20 @@ class SyclBackend final : public Backend
                 dnnl_eng_.push_back(dnnl::sycl_interop::make_engine(devs_[i], ctx_));
                 dnnl_strm_.push_back(dnnl::sycl_interop::make_stream(dnnl_eng_.back(), qs_[i]));
             }
+            // Fused prefill attention (oneDNN Graph SDPA) gets its own engines
+            // so its allocator can enforce the seal; its streams wrap the same
+            // in-order queues, so it stays ordered against everything else.
+            sdpa_on_ = !dnnl_attn_off_ && std::getenv("ORACLE_GPU_NO_SDPA") == nullptr;
+            if (sdpa_on_)
+            {
+                sdpa_alloc_.emplace(dnnl::graph::sycl_interop::make_allocator(graph_alloc, graph_free));
+                for (size_t i = 0; i < devs_.size(); ++i)
+                {
+                    sdpa_eng_.push_back(
+                        dnnl::graph::sycl_interop::make_engine_with_allocator(devs_[i], ctx_, *sdpa_alloc_));
+                    sdpa_strm_.push_back(dnnl::sycl_interop::make_stream(sdpa_eng_.back(), qs_[i]));
+                }
+            }
         }
 #endif
 
@@ -1161,6 +1216,9 @@ class SyclBackend final : public Backend
         sealed_ = mode;
         post_load_bytes_ = 0;
         post_load_hits_ = 0;
+#if ORACLE_GPU_DNNL
+        g_graph_seal.store(mode);
+#endif
     }
 
     void report_post_load_alloc(int dev, int64_t bytes)
@@ -1606,6 +1664,186 @@ class SyclBackend final : public Backend
                         /*c_f32=*/false);
             }
         }
+    }
+
+    // Fused causal prefill attention: one oneDNN Graph SDPA partition (the
+    // micro_sdpa flash kernel) per chunk, replacing gemm_attention's per-head
+    // QK^T GEMM -> f32 score table -> softmax -> bf16 probs -> PV GEMM loop.
+    // GQA is expressed in 5-D so the existing buffers map with zero copies:
+    //   Q/Out [T, n, H]   as [1, kh, G, T, H]  strides {-, G*H, H, n*H, 1}
+    //   K/V   [S, kh, H]  as [1, kh, 1, L, H]  strides {-, H,   H, kh*H, 1}
+    // and the chunk's causal bound is the bottom-right mask
+    //   row + (L - T) >= col,  i.e. query row r sees keys [0, S0 + r],
+    // built from GenIndex ops with L and T passed as runtime host scalars.
+    // Q arrives pre-scaled (scale op = 1). Scores and the softmax stay f32 and
+    // the probabilities enter the PV product as bf16 -- the same quantization
+    // points as gemm_attention; against an f64 reference it measured equal or
+    // lower error, and it is run-to-run deterministic (no split-K reduction).
+    // Shapes key a compiled-partition LRU: a new (T, L) reuses the JIT'd kernel
+    // and compiles in ~0.3-4 ms; a new kernel variant JITs once per machine
+    // (~0.3 s, then the driver's persistent cache). No device allocations at
+    // compile or execute (the seal-aware graph_alloc enforces that).
+    struct SdpaPart
+    {
+        dnnl::graph::compiled_partition cp;
+        dnnl::graph::logical_tensor q, k, v, o, scale, skv, sq, ninf;
+        std::list<std::vector<int64_t>>::iterator lru;
+        int dev = 0;
+    };
+
+    SdpaPart sdpa_build(int dev, int64_t T, int64_t L, int n, int kh, int H)
+    {
+        using lt = dnnl::graph::logical_tensor;
+        using dnnl::graph::op;
+        const int64_t G = n / kh;
+        const lt::dims q_sz = {1, kh, G, T, H}, q_st = {T * n * H, G * H, H, static_cast<int64_t>(n) * H, 1};
+        const lt::dims kv_sz = {1, kh, 1, L, H}, kv_st = {L * kh * H, H, H, static_cast<int64_t>(kh) * H, 1};
+        const lt::dims sc_sz = {1, kh, G, T, L};
+        const auto strided = lt::layout_type::strided;
+        size_t id = 0;
+        SdpaPart p;
+        p.dev = dev;
+        p.q = lt(id++, lt::data_type::bf16, q_sz, q_st);
+        p.k = lt(id++, lt::data_type::bf16, kv_sz, kv_st);
+        p.v = lt(id++, lt::data_type::bf16, kv_sz, kv_st);
+        p.o = lt(id++, lt::data_type::bf16, q_sz, q_st);
+        p.scale = lt(id++, lt::data_type::f32, 0, strided, lt::property_type::host_scalar);
+        p.skv = lt(id++, lt::data_type::s32, 0, strided, lt::property_type::host_scalar);
+        p.sq = lt(id++, lt::data_type::s32, 0, strided, lt::property_type::host_scalar);
+        p.ninf = lt(id++, lt::data_type::f32, 0, strided, lt::property_type::host_scalar);
+        const lt score(id++, lt::data_type::f32, sc_sz, strided);
+        const lt scaled(id++, lt::data_type::f32, sc_sz, strided);
+        const lt irow(id++, lt::data_type::s32, sc_sz, strided);
+        const lt shifted(id++, lt::data_type::s32, sc_sz, strided);
+        const lt bound(id++, lt::data_type::s32, sc_sz, strided);
+        const lt icol(id++, lt::data_type::s32, sc_sz, strided);
+        const lt keep(id++, lt::data_type::boolean, sc_sz, strided);
+        const lt masked(id++, lt::data_type::f32, sc_sz, strided);
+        const lt probs(id++, lt::data_type::bf16, sc_sz, strided);
+        op bmm1(id++, op::kind::MatMul, "bmm1");
+        bmm1.set_attr<bool>(op::attr::transpose_b, true);
+        bmm1.add_inputs({p.q, p.k});
+        bmm1.add_outputs({score});
+        op smul(id++, op::kind::Multiply, "scale");
+        smul.add_inputs({score, p.scale});
+        smul.add_outputs({scaled});
+        op gir(id++, op::kind::GenIndex, "row");
+        gir.set_attr<int64_t>(op::attr::axis, -2);
+        gir.add_inputs({scaled});
+        gir.add_outputs({irow});
+        op madd(id++, op::kind::Add, "row_plus_kv");
+        madd.add_inputs({irow, p.skv});
+        madd.add_outputs({shifted});
+        op msub(id++, op::kind::Subtract, "minus_q");
+        msub.add_inputs({shifted, p.sq});
+        msub.add_outputs({bound});
+        op gic(id++, op::kind::GenIndex, "col");
+        gic.set_attr<int64_t>(op::attr::axis, -1);
+        gic.add_inputs({scaled});
+        gic.add_outputs({icol});
+        op mge(id++, op::kind::GreaterEqual, "causal");
+        mge.add_inputs({bound, icol});
+        mge.add_outputs({keep});
+        op sel(id++, op::kind::Select, "mask");
+        sel.add_inputs({keep, scaled, p.ninf});
+        sel.add_outputs({masked});
+        op smx(id++, op::kind::SoftMax, "softmax");
+        smx.set_attr<int64_t>(op::attr::axis, -1);
+        smx.set_attr<std::string>(op::attr::mode, "inf_as_zero");
+        smx.add_inputs({masked});
+        smx.add_outputs({probs});
+        op bmm2(id++, op::kind::MatMul, "bmm2");
+        bmm2.add_inputs({probs, p.v});
+        bmm2.add_outputs({p.o});
+        dnnl::graph::graph g(dnnl::engine::kind::gpu);
+        for (const op *o : {&bmm1, &smul, &gir, &madd, &msub, &gic, &mge, &sel, &smx, &bmm2})
+        {
+            g.add_op(*o);
+        }
+        g.finalize();
+        auto parts = g.get_partitions();
+        if (parts.size() != 1 || !parts[0].is_supported())
+        {
+            throw std::runtime_error("SDPA graph did not fuse into one partition (" + std::to_string(parts.size()) +
+                                     ")");
+        }
+        p.cp = parts[0].compile({p.q, p.k, p.scale, p.skv, p.sq, p.ninf, p.v}, {p.o},
+                                sdpa_eng_[static_cast<size_t>(dev)]);
+        return p;
+    }
+
+    // Compiled partition for this shape (LRU, like dnnl_prim: chunked prefill
+    // keys on the live context length). 1024 entries match oneDNN Graph's own
+    // compiled-partition cache, which holds them anyway (~72 KiB of host memory
+    // each, measured), and cover a 262K two-card ingest (514 shapes) without an
+    // eviction. Evicting drains the owning queue so no queued kernel outlives
+    // its partition. ORACLE_GPU_SDPA_CAP overrides the capacity;
+    // ORACLE_TRACE_SDPA logs every compile with its cost.
+    SdpaPart &sdpa_part(int dev, int64_t T, int64_t L, int n, int kh, int H)
+    {
+        static const size_t cap = [] {
+            const char *e = std::getenv("ORACLE_GPU_SDPA_CAP");
+            return e ? std::max<size_t>(1, std::strtoull(e, nullptr, 10)) : size_t{1024};
+        }();
+        static const bool trace = std::getenv("ORACLE_TRACE_SDPA") != nullptr;
+        const std::vector<int64_t> key{dev, T, L, n, kh, H};
+        auto it = sdpa_parts_.find(key);
+        if (it != sdpa_parts_.end())
+        {
+            sdpa_lru_.splice(sdpa_lru_.begin(), sdpa_lru_, it->second.lru);
+            return it->second;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        SdpaPart p = sdpa_build(dev, T, L, n, kh, H);
+        if (trace)
+        {
+            const double ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "[sdpa] dev%d compile T=%lld L=%lld: %.2f ms\n", dev, static_cast<long long>(T),
+                         static_cast<long long>(L), ms);
+        }
+        if (sdpa_parts_.size() >= cap)
+        {
+            auto old = sdpa_parts_.find(sdpa_lru_.back());
+            qs_[static_cast<size_t>(old->second.dev)].wait();
+            sdpa_parts_.erase(old);
+            sdpa_lru_.pop_back();
+        }
+        sdpa_lru_.push_front(key);
+        p.lru = sdpa_lru_.begin();
+        return sdpa_parts_.emplace(key, std::move(p)).first->second;
+    }
+
+    // Runs the fused causal attention for a T > 1 chunk at depth S0. Returns
+    // false (caller falls back to gemm_attention) only if the partition could
+    // not be built for this shape.
+    bool graph_sdpa(int dev, const bf16 *Q, const bf16 *K, const bf16 *V, bf16 *Out, int64_t T, int64_t S0, int n,
+                    int kh, int H)
+    {
+        const int64_t L = S0 + T;
+        SdpaPart *p = nullptr;
+        try
+        {
+            p = &sdpa_part(dev, T, L, n, kh, H);
+        }
+        catch (const std::exception &e)
+        {
+            std::fprintf(stderr, "[sdpa] T=%lld L=%lld unavailable (%s); using gemm_attention\n",
+                         static_cast<long long>(T), static_cast<long long>(L), e.what());
+            return false;
+        }
+        using dnnl::graph::tensor;
+        const dnnl::engine &eng = sdpa_eng_[static_cast<size_t>(dev)];
+        // Host scalars are read when the kernel is submitted.
+        int32_t kv_len = static_cast<int32_t>(L), q_len = static_cast<int32_t>(T);
+        float one = 1.0f, ninf = -std::numeric_limits<float>::infinity();
+        const tensor tq(p->q, eng, const_cast<bf16 *>(Q)), tk(p->k, eng, const_cast<bf16 *>(K)),
+            tv(p->v, eng, const_cast<bf16 *>(V)), to(p->o, eng, Out);
+        p->cp.execute(sdpa_strm_[static_cast<size_t>(dev)],
+                      {tq, tk, tensor::make_scalar_tensor(p->scale, &one), tensor::make_scalar_tensor(p->skv, &kv_len),
+                       tensor::make_scalar_tensor(p->sq, &q_len), tensor::make_scalar_tensor(p->ninf, &ninf), tv},
+                      {to});
+        return true;
     }
 #endif
 
@@ -2220,10 +2458,24 @@ class SyclBackend final : public Backend
             // kernel below stays as the fallback (ORACLE_GPU_NO_DNNL[_ATTN]).
             // window/ring > 0 (sliding layers) reach here only via the DNNL-gated
             // dispatch in attention() — the fallback kernels are causal-global only.
+            // Plain causal global layers (every Qwen layer) take the fused
+            // oneDNN Graph SDPA; gemm_attention is its fallback and A/B
+            // control (ORACLE_GPU_NO_SDPA).
             if (dnnl_on_ && !dnnl_attn_off_)
             {
-                gemm_attention(dev, Q, K, V, Out, T, S0, n, G, kh, H, kv, window, ring);
-                return;
+                const bool plain = kv.src == nullptr && window == 0 && ring == 0;
+                if (sdpa_on_ && plain && graph_sdpa(dev, Q, K, V, Out, T, S0, n, kh, H))
+                {
+                    return;
+                }
+                // Once SDPA qualified at prewarm, gemm_attention's scratch is
+                // not reserved: a sealed backend takes the allocation-free
+                // streaming kernel below for a shape SDPA could not build.
+                if (!(sdpa_on_ && plain && sealed_ != 0 && !gemm_attn_reserved_))
+                {
+                    gemm_attention(dev, Q, K, V, Out, T, S0, n, G, kh, H, kv, window, ring);
+                    return;
+                }
             }
 #endif
             (void)window;
@@ -6841,17 +7093,66 @@ kernel void flash_partial(
         ensure_q8_scratch(q8_xd_, dev, elements / 16);
     }
 
-    void reserve_attn_scratch(int dev, int64_t chunk, int64_t heads,
+    void reserve_attn_scratch(int dev, int64_t chunk, int64_t heads, int64_t kv_heads, int64_t head_dim,
                               int64_t max_seq) override
     {
         if (chunk < 1 || heads < 1 || max_seq < 1)
         {
             return;
         }
-        // gemm_attention (the oneDNN/DPAS prefill tier) blocks the queries so
-        // scores stay under gemm_cap_, then sizes the block from the depth --
-        // so every new depth is a slightly different exact-fit request. Take
-        // both buffers straight to the cap once.
+#if ORACLE_GPU_DNNL
+        // The fused SDPA tier needs no scratch. Build its widest partition now:
+        // if that works, gemm_attention is only a per-shape fallback and its
+        // context-scaled score/prob surfaces are not reserved (192 MiB/card).
+        // If it fails, SDPA is off for every device and they all reserve.
+        bool gemm = true;
+        const int64_t widest = std::min(chunk, max_seq);
+        if (sdpa_on_ && flash_prefill_ && widest >= 2 && kv_heads >= 1 && heads % kv_heads == 0)
+        {
+            try
+            {
+                sdpa_part(dev, widest, max_seq, static_cast<int>(heads), static_cast<int>(kv_heads),
+                          static_cast<int>(head_dim));
+                gemm = false;
+            }
+            catch (const std::exception &e)
+            {
+                std::fprintf(stderr, "[sdpa] disabled, using gemm_attention: %s\n", e.what());
+                sdpa_on_ = false;
+                for (int d = 0; d < dev; ++d)
+                {
+                    reserve_gemm_attention(d, chunk, max_seq);
+                }
+            }
+        }
+        if (gemm)
+        {
+            reserve_gemm_attention(dev, chunk, max_seq);
+        }
+#endif
+        // Global-memory scores. With the fast-prefill tier every T > 1 chunk
+        // takes the flash path, so the only users are the decode tiers (and
+        // verify, which decodes row by row): n*M f32 at M <= max_seq.
+        // Without it, a prefill chunk past kScoreSlmCap runs attn_core on
+        // T*n*M gmem scores, handing off to the streaming tier above
+        // kScoreGmemLimit, so that limit is the bound.
+        if (flash_prefill_)
+        {
+            ensure_scores(dev, heads * max_seq);
+        }
+        else if (max_seq > kScoreSlmCap)
+        {
+            ensure_scores(dev, std::min(chunk * heads * max_seq, kScoreGmemLimit / 4));
+        }
+    }
+
+#if ORACLE_GPU_DNNL
+    // gemm_attention (the oneDNN/DPAS prefill tier) blocks the queries so
+    // scores stay under gemm_cap_, then sizes the block from the depth -- so
+    // every new depth is a slightly different exact-fit request. Take both
+    // buffers straight to the cap once.
+    void reserve_gemm_attention(int dev, int64_t chunk, int64_t max_seq)
+    {
         const int64_t sc = std::min(chunk * max_seq * 4, gemm_cap_);
         if (gsc_.size() < devs_.size())
         {
@@ -6860,15 +7161,9 @@ kernel void flash_partial(
         }
         ensure_bytes(dev, gsc_[static_cast<size_t>(dev)], sc);
         ensure_bytes(dev, gpr_[static_cast<size_t>(dev)], sc / 2);
-        // The SLM-cap attention path's own gmem scores. Only reachable past
-        // kScoreSlmCap, and it hands off to the streaming flash tier above
-        // kScoreGmemLimit, so that limit is the bound.
-        if (max_seq > kScoreSlmCap)
-        {
-            ensure_scores(dev, std::min(chunk * heads * max_seq,
-                                        kScoreGmemLimit / 4));
-        }
+        gemm_attn_reserved_ = true;
     }
+#endif
 
     // pow2-grow a per-device scratch (same pattern as ensure_flash_part).
     void ensure_q8_scratch(std::vector<Buf> &v, int dev, int64_t bytes)
@@ -8834,8 +9129,19 @@ kernel void flash_partial(
     };
     std::map<std::vector<int64_t>, DnnlPrim> dnnl_prims_; // see dnnl_prim()
     std::list<std::vector<int64_t>> dnnl_lru_;            // most recent first
+    // Fused prefill attention (graph_sdpa). Declared engines-first so the
+    // compiled partitions are destroyed before the engines they were built on.
+    bool sdpa_on_ = false; // ORACLE_GPU_NO_SDPA / ORACLE_GPU_NO_DNNL_ATTN: gemm_attention
+    // optional: dnnl::graph::allocator's default constructor builds a host
+    // allocator, which this SYCL runtime rejects.
+    std::optional<dnnl::graph::allocator> sdpa_alloc_;
+    std::vector<dnnl::engine> sdpa_eng_;
+    std::vector<dnnl::stream> sdpa_strm_;
+    std::map<std::vector<int64_t>, SdpaPart> sdpa_parts_; // see sdpa_part()
+    std::list<std::vector<int64_t>> sdpa_lru_;            // most recent first
     std::vector<Buf> kmat_, vmat_; // materialized K/V rows (k=v layers)
     std::vector<Buf> gsc_, gpr_;   // gemm_attention scores f32 / probs bf16
+    bool gemm_attn_reserved_ = false; // gsc_/gpr_ taken to their cap (reserve_gemm_attention)
     // Scores-scratch cap: gemm_attention blocks the queries so gsc_/gpr_ never
     // exceed this. The old 512 MiB let a deep-context chunk keep a 256 MiB score
     // matrix + 128 MiB probs when a 4x-smaller query block computes bit-identical
