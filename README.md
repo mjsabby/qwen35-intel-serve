@@ -284,6 +284,10 @@ with the sequential Gated DeltaNet scan in the same session, 58.1 s before
 microbatching and 107.7 s before the fused SDPA tier
 ([VERIFICATION.md](VERIFICATION.md)).
 
+[docs/comparison-2026-12-08.md](docs/comparison-2026-12-08.md) is the latest
+four-engine run (llama.cpp at HEAD with tensor split and MTP, irun, this repo);
+it supersedes the llama.cpp ratios below.
+
 [docs/comparison.md](docs/comparison.md) is the head-to-head against the two
 other B70 Qwen engines on this box and against llama.cpp's SYCL backend, all
 on identical token streams. Short version for 27B on two cards: this engine is
