@@ -183,12 +183,40 @@
     - **`bf16` wired** (send buffer separate from receive, same fix): pp512/pp2048 **1,817 / 2,241 tok/s (+10.3% / +13.0%)**, hang-free in its runs, but against the f64 oracle (0.8B W=2) max \|d\| **0.503 vs 0.343** and mean +3.9% → opt-in only (BF16 quality is the contract).
     - **Not done:** dedicated BCS copy queues; the ≥50-iteration stress gate (stopped after the reset). Next lead: rerun with copy offload disabled (`UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD=1`) to test whether the driver's copy-engine jobs are what starve.
 
-- [ ] **3.2 Implement 2-Tile / 2-Microbatch Async TP Overlap (BCS P2P copy concurrent with CCS XMX GEMM)**
+- [x] **3.2 Implement 2-Tile / 2-Microbatch Async TP Overlap (BCS P2P copy concurrent with CCS XMX GEMM)**
   - **Target:** `src/gpu/gpu_model.cpp:1665-1667,1741-1749,1808-1812`, `src/gpu/sycl_backend.cpp`
   - **Change:** Split row-parallel output projections (and optionally full `T=2048` into 2×`T=1024` microbatches so activations fit inside B70's measured `24 MiB @ 3,597 GB/s` L2 cache!) into disjoint halves A/B: while BCS pulls tile A over PCIe, CCS executes tile B's oneDNN GEMM (97.8%–99.9% overlap proven!). Support both bitwise-exact F32 and direct-BF16 GEMM dst modes.
   - **Expected:** Live 27B pp2048 **`1,051 → ~905 ms` (row-tile overlap, already verified)** and up to **`~770–800 ms` (−250–280 ms)** with full 2-microbatch pipelining. Decode untouched (`52.1 ms`).
   - **Gate:** Bitwise parity between overlapped and serial tiled schedules; f64 oracle check if BF16 dst enabled.
-  - **Result:** _TBD_
+  - **Result:** ✅ **Validated. 27B pp2048 2,122 → 2,595 tok/s (965 → 789 ms, −176 ms, +22%); sealed ingests 98K 58.1 → 49.6 s (+17%) and 188K 129.6 → 113.3 s (+14%); same-session A/Bs. Decode and MTP unchanged and bitwise.**
+    - **What shipped.**
+      - Two-card prefill chunks of ≥ 256 rows run as two row microbatches through every layer.
+      - `allreduce_round_begin`/`end` split the full-width f32 exchange. Each half's pull runs on a per-card copy queue while the compute queues run the other half; `end` applies the same fused add and bf16 round.
+      - Per layer the order is A mixer, B mixer, A MLP, B MLP. The layer body became row-range `mixer_rows`/`mlp_rows` over row-offset scratch views.
+      - Verify blocks, MoE, probes and the opt-in `scatter`/`bf16` exchanges keep whole chunks. `ORACLE_GPU_MICROBATCH=0` is the control.
+    - **27B, same session** (`--no-vision`, tok/s; 188K is a sealed 187,803-token ingest without needles):
+
+      | | microbatch off | split attention core | whole attention core |
+      |---|---:|---:|---:|
+      | pp512 | 1,786 | 1,860 | 1,842 |
+      | pp1024 | 2,017 | 2,449 | 2,427 |
+      | pp2048 | 2,122 | **2,595** | 2,579 |
+      | 188K ingest | 129.6 s | 125.6 s | **113.3 s** |
+      | 188K per-chunk, first → second half | 1,720 → 1,258 | 1,891 → 1,224 | 2,059 → 1,387 |
+
+    - **The attention core runs whole from 4K depth.** Splitting everything first regressed chunks past ~120K (−1.6% to −3.6% per chunk). The SDPA probe showed why: a 512-row launch costs **31–34% more per row** than a 1024-row launch at every depth from 16K to 188K, while 1024-row halves of a 2048-row chunk cost the same as the whole (±1%). So from `ORACLE_GPU_MICROBATCH_ATTN_DEPTH` (4096) an attention layer runs per-half projections, one core over the whole chunk, then per-half gate and out-projection. Below 4K the split core is ~1% faster. The SDPA core is row-invariant, so the two schedules are bitwise identical.
+    - **Numerics.** Half-height GEMMs round differently, like any change of chunk size, so the result is not bitwise against whole-chunk prefill: 27B final logits max |d| 0.30, same argmax. Against the f64 oracle (0.8B, two cards, 384 positions) microbatched prefill scores mean 0.02427 / max 0.345 / argmax 378, and whole chunks 0.02416 / 0.343 / 379.
+    - **Gates passed:**
+      - 50× pp2048 stress at 2,608.6 tok/s: no hang and no xe/GuC reset (kernel log read with `sudo dmesg`).
+      - Sealed 98K and 188K ingests: 4/4 needles each.
+      - `spec_exact` bitwise: shallow, 91.5K and 147K deep.
+      - `scatter` and `bf16` outputs bitwise unchanged; reruns bitwise.
+    - **Review fixes before landing:**
+      - Prewarm sizes whole chunks taller than a half (non-default `--chunk` or threshold).
+      - Grow-only scratch drains the queue before freeing.
+      - A one-row half no longer takes the fused decode q|gate path.
+      - `begin` refuses to reallocate the staging buffer under an in-flight pull.
+    - **Versus the estimate.** It recovered −176 ms of the projected −250–280 ms. Not all of the exchange hides: at half height the GEMMs are a little slower, and the attention layers' staged core leaves part of two pulls exposed.
 
 ---
 
@@ -252,13 +280,25 @@
   - **Gate:** Inspect ZEBin `.ze_info` (verify zero unexpected spills/private_size), pass `fmath-test` + f64 oracle.
   - **Result:** _TBD_
 
-- [ ] **6.2 Recover oneDNN `det=1` f32-dst penalty (`−26.5%`) & enable SwiGLU post-op fusion**
+- [!] **6.2 Recover oneDNN `det=1` f32-dst penalty (`−26.5%`) & enable SwiGLU post-op fusion**
   - **Target:** `src/gpu/sycl_backend.cpp:1294-1335`, `src/gpu/gpu_model.cpp`
   - **Change:**
     - Use `bf16` dst where downstream consumes BF16 (`145.7 vs 113.4 TF/s`, `+28.5%` with `det=1` intact) and/or pre-pack BF16 weights with `format_tag::any` (`149.0 TF/s`, `+31.3%` with `det=1` intact, only `+0.2%` VRAM!). Verify T=1 GEMV speed isn't hurt by `format_tag::any` (benchmark both T=1 and T=1024!).
     - Fuse `eltwise_swish + binary_mul` (SwiGLU) as a oneDNN post-op on MLP up/gate prefill (`1.311 ms` fused vs `1.398 ms` bare GEMM + eliminates 64L `swiglu` launch = `−17 ms` & `6.8 GB` DRAM traffic).
   - **Gate:** Verify T=1 decode does not regress; rerun determinism + f64 oracle check.
-  - **Result:** _TBD_
+  - **Result:** ❌ **Invalidated by measurement: ≤~3% of pp2048 available, not worth the risk.**
+    - **Where prefill goes now.** Attribution by subtraction (`ORACLE_GPU_PROBE`, 27B pp2048, 964 ms, cards overlap so shares sum past 100%):
+      - dense MLP 446 ms (46%);
+      - cross-card reduction **309 ms (32%)**;
+      - GDN scan 197 ms (20%);
+      - GDN projections 159 ms (16%);
+      - attention projections 58 ms (6%);
+      - GDN conv 53 ms (6%);
+      - attention core 16 ms (2%).
+    - **The matmuls are already near peak.** In-engine, every prefill GEMM runs at **108–141 TF/s per card** (`ONEDNN_VERBOSE=profile_exec`; MLP gate/up 140, down f32 137, GDN qkv/z 108–113), against a ~150 TF/s power-limited sustained peak. The "f32-dst penalty" does not appear: the down projection with f32 dst runs at 137 TF/s. The MLP's 446 ms is ~265 ms of GEMMs; the rest is cross-card waiting.
+    - **Fused T>1 projections** (engine descriptors, random weights, same-window A/B): GDN qkv|z −0.10 to −0.12 ms per layer-chunk (~−11 ms per pp2048), MLP gate|up −0.01 to −0.04 ms (~−3 ms); batched gate|up is no better. The fusions need row strides threaded through the conv and all three scan tiers.
+    - **Pre-packed weights** (`format_tag::any`, alternating A/B, M=1024): GDN qkv +13.9%, z +8.5%, attention k/v +54% (tiny GEMMs), MLP gate +2.8%, down +2.9%, out-projections +1%, so ~−18 ms per pp2048. At M=1 and M=9 (decode, verify) it is neutral except the f32-dst projections, which get *slower* (MLP down −8.7%, GDN out −3 to −5%); packing only the non-regressing shapes leaves ~1.6% and needs MTP row-invariance re-proven on the new layout.
+    - **Next.** The cross-card reduction is the prefill lever (3.2), then the GDN scan (4.2).
 
 - [ ] **6.3 Fuse small projections for prefill & decode (`β|α` into `qkv|z`, `k,v` into `q|gate`)**
   - **Target:** `src/gpu/gpu_model.cpp`, weight loader in `src/gpu/gpu_model.cpp`
@@ -372,8 +412,8 @@ Update **Actual** as phases are checked off:
 
 | Metric | Baseline (`06e3fe1`) | Pure-BF16 Target (Phases 1–6) | Stretch Target (+Phase 7) | Actual (Validated) |
 |---|---:|---:|---:|---:|
-| **Prefill `T=2048`** | `1,926 tok/s` (`1.06 s`) | **`3,800–4,400 tok/s`** | **`5,500–7,000 tok/s`** (INT8 XMX) | `2,123 tok/s` (Ph 2 SDPA + Ph 4.1 gate hoist, bitwise; `T=65,536`: `1,183 → 1,809 tok/s` Ph 2). Opt-in exchanges: `2,137` scatter (bitwise; under investigation) / `2,241` bf16 (quality trade) — measured before Ph 4.1 |
-| **Prefill `98K` real ingest** | `932 tok/s` (`105 s`) | **`2,500–2,900 tok/s`** (`34–39 s`) | **`3,500+ tok/s`** (`<28 s`) | **`1,573 tok/s` (`62.5 s`), sealed, 4/4 needles (Ph 2; same-session baseline `913 tok/s`, `107.7 s`)** |
+| **Prefill `T=2048`** | `1,926 tok/s` (`1.06 s`) | **`3,800–4,400 tok/s`** | **`5,500–7,000 tok/s`** (INT8 XMX) | `2,609 tok/s` (Ph 3.2 microbatched prefill hides the cross-card exchange; same-session whole-chunk control `2,122`; Ph 2 SDPA + Ph 4.1 gate hoist before it). `T=65,536`: `1,183 → 1,809` (Ph 2) `→ 2,308 tok/s` (Ph 3.2). Opt-in byte-saving exchanges (`scatter`, `bf16`) were measured before Ph 4.1 and now run whole chunks |
+| **Prefill `98K` real ingest** | `932 tok/s` (`105 s`) | **`2,500–2,900 tok/s`** (`34–39 s`) | **`3,500+ tok/s`** (`<28 s`) | **`1,975 tok/s` (`49.6 s`), sealed, 4/4 needles (Ph 2 + 3.2; same-session whole-chunk `1,686 tok/s`, `58.1 s`). `188K` text-only: `113.3 s` (whole-chunk `129.6 s`)** |
 | **Plain `T=1` decode (`512`/`2K`)** | `19.2 tok/s` (`52.1 ms`) | **`20.0–20.6 tok/s`** | **`~24 tok/s`** (`BF12`) | `19.57 / 19.56 tok/s` (7.1b XMX decode attention); at depth `17.51` @ 64K, `17.38` @ 98K, `16.01` @ 188K (ESIMD: `16.96` / `16.30` / `14.43`) |
 | **Speculative decode (code/edit, shallow)** | `33–40 tok/s` (divergent) | **`55–71 tok/s` (bit-exact)** | **`80–100+ tok/s`** (shortlist+tree) | **`55.5` code / `55.3` reasoning / `68.1` edit / `35.2` prose, bit-exact (k=6, Ph 1)** |
 | **Speculative decode (`98K` context)** | `24.1 tok/s` (synth) | **`35–40 tok/s`** (Ph 1) | **`55–68 tok/s`** (7.1+7.2) | **`56.4 tok/s` @ 91.5K real prompt (k=6; `50.2` k=4, `55.9` k=8), bit-exact (Ph 1 + 7.1b XMX decode attention); `54.0 tok/s` @ 147K sealed 155,648 (3.4× plain)** |

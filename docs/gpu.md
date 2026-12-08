@@ -39,6 +39,38 @@ two cards, the backend pulls the peer partial through device-to-device copy
 into local memory and performs the same local add/round sequence on both
 cards. Kernels do not use cross-device atomics or unordered reductions.
 
+Those pulls are about a third of a two-card prefill chunk when the cards
+simply wait for them, because PCIe moves a 1024-row f32 partial in about a
+millisecond, 128 times per chunk. Prefill chunks of at least 256 rows
+therefore run as two row microbatches through every layer: A = the first half
+of the rows, rounded up, and B = the rest. Each half's pull goes on a per-card
+copy queue (`Backend::allreduce_round_begin`) and transfers while the compute
+queues run the other half. `allreduce_round_end` then makes both compute
+queues wait for both pulls and applies the whole-chunk exchange's fused add
+and bf16 round to that half. Per layer the order is A mixer, B mixer, A MLP,
+B MLP, with the residual adds in between. On each card's in-order compute
+queue the KV cache, the conv window and the DeltaNet state see A's rows before
+B's, as they would in one chunk.
+
+The attention core is the exception. A 512-row SDPA launch costs about a third
+more per row than a 1024-row one: 31–34% on the 27B per-card shapes from 16K
+to 188K deep, while 1024-row halves of a 2048-row chunk cost the same as the
+whole. So from 4,096 tokens of depth (`ORACLE_GPU_MICROBATCH_ATTN_DEPTH`) a
+full-attention layer runs its projections per half, then one attention core
+over the whole chunk, then the gate and out-projection per half. Below that
+depth the split core is about 1% faster, because each half's core hides the
+other half's exchange. The SDPA core is row-invariant, so both schedules give
+bitwise-identical output.
+
+The microbatched forward runs its GEMMs at half the row count, so it differs
+from whole-chunk prefill only by rounding, like any change of chunk size.
+Against the f64 oracle (0.8B, two cards, 384 positions) it scores mean |d|
+0.02427 / max 0.345 / argmax 378 of 384, against 0.02416 / 0.343 / 379 for
+whole chunks. Verify blocks never split, so MTP stays bitwise. On 27B, in one
+session, pp2048 goes from 2,122 to 2,595 tok/s and a sealed 188K ingest from
+129.6 to 113.3 s. `ORACLE_GPU_MICROBATCH=0` is the A/B control. The opt-in
+`scatter`/`bf16` exchanges keep whole chunks.
+
 The two cards share **one** `sycl::context`, with peer access enabled on both
 directions *before* the context is created — that order matters, because the
 Level-Zero V2 adapter establishes cross-device mappings at context creation and
@@ -303,6 +335,9 @@ vision patches and can be changed with `ORACLE_MAX_VISION_PATCHES`.
 | `ORACLE_GPU_ATTN_ROWS=1..8` | rows per batched verify-attention launch (default 8); `1` is the per-row A/B control |
 | `ORACLE_QWEN_XMX=0` | diagnostic: Qwen decode attention on the previous two-phase ESIMD kernels instead of the fused XMX kernel |
 | `ORACLE_GPU_ALLREDUCE=scatter\|bf16` | experimental cross-card exchanges (see docs/remaining-work.md); default `full` |
+| `ORACLE_GPU_MICROBATCH=0` | diagnostic: two-card prefill chunks run whole instead of as two overlapped row microbatches |
+| `ORACLE_GPU_MICROBATCH_MIN=N` | smallest two-card prefill chunk, in rows, that is split into microbatches (default 256) |
+| `ORACLE_GPU_MICROBATCH_ATTN_DEPTH=N` | cache depth from which a microbatched chunk runs one attention core over both halves (default 4096) |
 | `ORACLE_GPU_MMVQ=0|1` | diagnostic Q8 decode variant pin |
 
 The additional `ORACLE_GPU_*` variables in the backend are forensic tuning

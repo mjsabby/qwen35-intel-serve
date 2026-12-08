@@ -113,12 +113,42 @@ head) and 27B final logits after a 2048-token prefill (three per key head) are
 byte-identical. Same-session 27B: pp512 1661.4 -> 1781.1, pp2048 1991.4 ->
 2123.2 tok/s, decode unchanged.
 
+Two-card prefill then overlapped the cross-card exchange with compute by
+running each chunk of at least 256 rows as two row microbatches
+([docs/gpu.md](docs/gpu.md), "Parallel layout"). Half-height GEMMs round
+differently, so the gate is the f64 oracle plus bitwise checks of everything
+that must not move:
+
+| gate | result |
+|---|---|
+| 0.8B all-position logits vs the f64 oracle, two cards, 384 real tokens: mean / max abs, argmax | microbatched 0.02427 / 0.345, 378 of 384; whole chunks 0.02416 / 0.343, 379 of 384 |
+| 27B final logits after a 2048-token prefill, microbatched vs whole | max abs 0.30, same argmax |
+| whole attention core (from 4K depth) vs per-half cores | bitwise identical (the SDPA core is row-invariant) |
+| reruns; `ORACLE_GPU_ALLREDUCE=scatter` and `=bf16` (which keep whole chunks) | bitwise identical to before |
+| one-row halves (`ORACLE_GPU_MICROBATCH_MIN=2`, 9B, 2- and 3-token prompts) | max abs 0.094 / 0.125 vs whole, same argmax |
+| 27B pp2048 × 50 | 2,608.6 tok/s, no hang, no xe/GuC reset in the kernel log |
+| `tools/spec_exact.sh` 27B, 4 prompts × k = 4, 8 | 144/144 bitwise, rows / rollback / abandon ok |
+| same on a 91,557-token prompt, k = 4 / 6 / 8 | 96/96 bitwise, 47.98 / 55.60 / 56.10 tok/s |
+| same on a 147,360-token prompt at the sealed 155,648 MTP plan | 96/96 bitwise, 49.38 / 53.90 / 50.72 tok/s (plain 16.08), 0.66 GiB free after prewarm |
+| live API, 0.8B on two cards, plain and `--mtp`; `tests/serve_tests.py` | 65/65 and 65/65; 141/141 |
+| sealed 188,416 text-only, 187,803-token ingest, same session, microbatching off → on | 129.6 → 113.3 s; per-chunk 1,720 → 2,059 (first half), 1,258 → 1,387 tok/s (second half) |
+| sealed 98,304, 98,003-token ingest + 4 needles, same session, off → on | 58.1 → 49.6 s (1,686 → 1,975 tok/s), 4/4 both; decode at 98K 16.95 / 17.35 tok/s |
+| 27B pp512 / pp1024 / pp2048, same session, off → on | 1,786 / 2,017 / 2,122 → 1,860 / 2,449 / 2,595 tok/s |
+
+A first version also split the attention core and was 1.6–3.6% slower per
+chunk past ~120K. A probe of the SDPA partition on the 27B per-card shapes
+explained it: a 512-row launch costs 31–34% more per row than a 1024-row
+launch at every depth from 16K to 188K, while 1024-row halves of a 2048-row
+chunk cost the same as one launch. From 4,096 tokens of depth the attention
+layer therefore runs one core over both halves.
+
 The BF16 context plans are validated at the planned sizes, sealed, on
 Qwen3.8-27B at two cards:
 
 | plan | gate | free after prewarm | result |
 |---|---|---:|---|
 | 188,416 text-only (`--no-vision`) | real 187,803-token ingest + 4 needles | 0.57 / 0.57 GiB | 137.3 s ingest, 4/4, decode 14.40 tok/s at 188K |
+| 188,416 text-only, microbatched prefill + XMX decode | same | 0.59 / 0.59 GiB | 116.8 s ingest, 4/4, decode 15.96 tok/s at 188K |
 | 147,456 with vision | real 146,853-token ingest + 4 needles | 0.60 / 1.83 GiB | 99.8 s ingest, 4/4, decode 15.03 tok/s at 147K |
 | 155,648 MTP (no vision tower) | `tools/spec_exact.sh` on a 147,360-token prompt | 0.68 / 0.68 GiB | rows / rollback / abandon ok, 96/96 bitwise, 25.64 vs 14.65 tok/s |
 | 155,648 MTP, batched verify attention | same, k = 4 / 6 / 8 | 0.62 / 0.62 GiB | rows / rollback / abandon ok, 96/96 bitwise at each k, 30.79 / 33.54 / 29.12 vs 14.66 tok/s |

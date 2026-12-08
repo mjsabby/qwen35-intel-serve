@@ -201,6 +201,9 @@ recovers 4/4. Free memory after prewarm is 0.57 / 0.57 and 0.60 / 1.83 GiB, as
 the planner's reserve predicts; over each run it fell by ~60 MiB with the seal
 held, i.e. driver-side growth (most likely the compiled prefill-attention
 partitions, one per new context length), which the 0.5 GiB reserve covers.
+With microbatched two-card prefill and the XMX decode kernel, the 188,416
+text-only gate ingests in 116.8 s (per-chunk 2,056 → 1,371 tok/s), decodes at
+15.96 tok/s at 188K, recovers 4/4 and leaves 0.59 GiB free after prewarm.
 MTP at 155,648 keeps greedy MTP bitwise equal to plain decoding on a
 147,360-token prompt (25.64 vs 14.65 tok/s, acceptance 0.74). Retrieval asks
 each needle after a reset and a full re-prefill: a Gated DeltaNet cache cannot
@@ -311,7 +314,26 @@ anything here. At the new default, 27B BF16 T=2048 (baseline 1.128 s):
 | Gated DeltaNet scan | 24.3% |
 | GDN projections | 12.8% |
 
+Re-profiled at 964 ms per pp2048 (after the fused SDPA and the GDN gate
+hoist), the MLP was 46%, the reduction 32%, the scan 20% and the GDN
+projections 16%. Every prefill GEMM already runs at 108–141 TF/s per card
+([OPTIMIZATIONS_PLAN.md](../OPTIMIZATIONS_PLAN.md), 6.2). Microbatching has
+since hidden most of the reduction (pp2048 965 → 789 ms), which leaves the
+Gated DeltaNet scan as the largest piece that is not a matmul.
+
 ### Cross-card reduction — partly done, the interesting part is open
+
+**Update (2026-12-08): the exchange now overlaps compute.** Two-card chunks
+of at least 256 rows run as two row microbatches. Each half's f32 pull runs on
+a per-card copy queue while the compute queues run the other half
+([docs/gpu.md](gpu.md), "Parallel layout"). In one session, 27B pp2048 went
+from 2,122 to 2,595 tok/s and a sealed 188K ingest from 129.6 to 113.3 s.
+Past 4K depth an attention layer runs one attention core over both halves,
+because a 512-row SDPA launch costs a third more per row than a 1024-row one.
+The byte-saving exchanges below are orthogonal: they shrink what is being
+hidden. They still run whole chunks. Pairing `scatter` with the split exchange
+is the next step if prefill needs more, but first `scatter` owes the stress
+run described below.
 
 **Update (2026-12-07).** The deterministic scatter hang is root-caused and
 fixed, and both byte-saving exchanges work, but neither is the default yet:
@@ -596,6 +618,9 @@ kernels measure 18.77 / 18.07 / 17.37 / 16.30 / 15.62 / 14.43 in the same
 session. Retrieval is 4/4 and there is no post-seal allocation.
 
 Prefill attention at depth is the fused SDPA tier (98K ingest 107.7 → 62.5 s).
+Two-card chunks then run as microbatches that hide the cross-card exchange,
+with one attention core per chunk past 4K depth (188K ingest 129.6 → 113.3 s
+in one session).
 Verify blocks share the decode kernel and run as extra DPAS rows, so deep
 speculative decode no longer pays per-row attention.
 

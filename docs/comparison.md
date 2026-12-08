@@ -100,6 +100,10 @@ Two changes account for the result:
 Decode attention has since moved to a fused XMX kernel (docs/gpu.md).
 Re-measured on 27B with `tools/bench.sh`, it decodes at 19.57 / 19.56 /
 17.51 tok/s at 512 / 2,048 / 65,536. The 0.8B–9B rows have not been re-run.
+Two-card prefill has since been microbatched to hide the cross-card exchange
+(docs/gpu.md, "Parallel layout"). 27B BF16 now prefills at 1856.4 / 2609.4 /
+2307.8 tok/s at 512 / 2,048 / 65,536, so the BF16 prefill ratios against
+llama.cpp below are now 2.04x / 2.00x.
 
 ## Qwen3.6-27B, 2 GPUs, batch 1
 
