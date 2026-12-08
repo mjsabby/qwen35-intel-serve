@@ -3018,10 +3018,11 @@ void GpuModel::prewarm_scratch()
                 contraction, cfg_.intermediate_size / g_);
         }
 
-        // Ordinary Q8 matmuls use MMVQ only below the T>=8 dequant/GEMM
-        // threshold. Split decode projections use one row.
+        // Ordinary Q8 matmuls quantize the activations of up to 16 rows (the
+        // weight-stationary MMVQ verify kernel); split decode projections use
+        // one row.
         int64_t elements =
-            std::min<int64_t>(chunk_, 7) * contraction;
+            std::min<int64_t>(chunk_, 16) * contraction;
         if (cfg_.is_moe)
         {
             const int64_t singleton_rows = std::min<int64_t>(
