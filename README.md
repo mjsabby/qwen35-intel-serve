@@ -182,8 +182,10 @@ verifies with the tiled hand-written matmuls instead of oneDNN; it is much
 slower and, unlike the default, not bitwise equal to plain decoding, so it
 only serves A/B work. Image and
 video input currently use the plain engine. For 27B, use BF16+MTP for
-throughput; use Q8 without MTP when maximum context or a one-card deployment
-matters (27B Q8 MTP helps only high-acceptance text, at k=2-4).
+throughput at BF16 quality, and Q8+MTP for the most tokens per second: on a
+code prompt it runs 74–82 tok/s at k = 3–6 against 31 tok/s plain Q8, and it
+is bitwise equal to plain Q8 greedy. Use Q8 without MTP when maximum context
+or a one-card deployment matters.
 
 ## Image and video
 
@@ -259,17 +261,18 @@ Measured on 2× B70, oneDNN enabled, strict allocation sealing:
 | 27B Q8 plain, 1 GPU | real chat, T=18 | 31.4 tok/s | 17.5 tok/s | — | 2.77 GiB |
 | 27B BF16 plain | real chat, T=32 | 187.2 tok/s | 17.0 tok/s | — | 4.95 / 6.18 GiB |
 | 27B BF16 MTP k=4 | synthetic T=512 | 1551.2 tok/s | 48.1 tok/s | 89.3% | 4.40 / 5.63 GiB |
-| 27B Q8 plain | real chat, T=23 | 74.6 tok/s | 28.5 tok/s | — | 16.50 / 17.73 GiB |
-| 27B Q8 MTP k=4 | same | 72.9 tok/s | 20.9 tok/s | 75.0% | 16.17 / 17.40 GiB |
+| 27B Q8 plain | real chat, T=57 | 203.1 tok/s | 31.2 tok/s | — | 16.54 / 17.76 GiB |
+| 27B Q8 MTP k=4 | same | 198.5 tok/s | 56.9 tok/s | 45.6% | 17.33 / 17.33 GiB |
 | 35B-A3B Q8 plain | real chat, T=23 | 221.1 tok/s | 77.0 tok/s | — | 13.15 / 14.33 GiB |
 | 35B-A3B Q8 MTP k=4 | same | 213.1 tok/s | 73.0 tok/s | 75.0% | 12.69 / 13.87 GiB |
 
 These are batch-1 serving numbers, not isolated kernel timings. Prompt
 content and length affect both attention cost and MTP acceptance; the short
 real-chat rows are dominated by fixed per-request cost and are not comparable
-to the pp512/pp2048 rows. The MTP and 35B-A3B rows predate the Gated DeltaNet
-scan rewrite and understate current prefill. The first three rows are
-re-measured on the current engine:
+to the pp512/pp2048 rows. The BF16 MTP and 35B-A3B rows predate the Gated
+DeltaNet scan rewrite and understate current prefill; the 27B Q8 real-chat
+rows are re-measured with the multi-row Q8 verify kernel. The first three rows
+are re-measured on the current engine:
 - fused SDPA prefill attention;
 - the hoisted Gated DeltaNet gates;
 - the fused XMX decode attention (64K decode 17.51 tok/s against 16.96 for the

@@ -331,9 +331,28 @@ are not GPU allocations and are outside this seal.
 
 Q8 mode quantizes each BF16 checkpoint matrix at load, row-wise in 32-element
 blocks, retaining signed int8 values and FP16 scales. It is a separate
-accuracy tier from BF16. Decode can quantize the activation once per
-32-element block and use int8 dot products; prefill normally dequantizes a
+accuracy tier from BF16. Decode quantizes the activation once per 32-element
+block and uses int8 dot products (MMVQ); prefill normally dequantizes a
 weight matrix to a reusable BF16 scratch surface and runs the XMX path.
+
+Speculative verify blocks and MTP commits (2–16 rows) run
+`q8_gemv_rows`, a weight-stationary MMVQ kernel. One subgroup per output
+streams the weight row once and applies each 32-block to every row's
+quantized activations. Per row, the lane's block order, the exact integer
+block dot, the f32 FMA chain and the subgroup sum are the T = 1 kernel's, so
+every verify row is bitwise the T = 1 result and greedy Q8 MTP equals plain
+Q8 greedy. Before this, small batches took the per-(row, output) GEMV, which
+reads the weights once per row, and 8 or more rows took the whole-weight
+dequant. Q8 MTP then barely beat plain decode; on a code prompt it now runs
+74–82 tok/s at k = 3–6, against 31 tok/s plain.
+
+Every int8 block dot is spelled as a reinterpret of the packed word as four
+`int8` lanes, widened and multiply-added (`dot4_i8`). That is the form IGC
+lowers to the hardware DP4A instruction. The shift-and-mask and
+`sycl::ext::oneapi::dot_acc` spellings compile to emulated byte arithmetic,
+4.5× slower on B70. Integer sums are exact, so the change of spelling changed
+no result. With it, a 5-row verify on the 27B MLP projections costs 0.97–1.15×
+a T = 1 step, where the emulated dots cost 1.48–1.85×.
 
 The engine does not accept a GGUF file. Quantization is deterministic and
 happens while loading the original safetensors, so model metadata, vision,

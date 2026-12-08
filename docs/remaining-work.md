@@ -112,25 +112,28 @@ Measured short-context serving baselines:
 | 27B Q8, 1 GPU, T=18 | 31.4 tok/s | 17.5 tok/s | — |
 | 27B BF16, 2 GPU, real T=32 | 187.2 tok/s | 17.0 tok/s | — |
 | 27B BF16 MTP k=4 | 183.1 tok/s | 44.7 tok/s | 89.3% |
-| 27B Q8, 2 GPU, T=23 | 74.6 tok/s | 28.5 tok/s | — |
-| 27B Q8 MTP k=4 | 72.9 tok/s | 20.9 tok/s | 75.0% |
+| 27B Q8, 2 GPU, real T=57 (2026-12-08) | 203.1 tok/s | 31.2 tok/s | — |
+| 27B Q8 MTP k=4, same prompt | 198.5 tok/s | 56.9 tok/s | 45.6% |
 | 35B-A3B Q8, 2 GPU, T=23 | 221.1 tok/s | 77.0 tok/s | — |
 | 35B-A3B Q8 MTP k=4 | 213.1 tok/s | 73.0 tok/s | 75.0% |
 
-Those short real-chat rows predate the Gated DeltaNet scan rewrites and are
-dominated by fixed per-request cost; they are kept only because the MTP and
-35B-A3B configurations have not been re-measured since. The batch-shaped
-numbers that are current, and the measured llama.cpp SYCL comparison, are in
-[docs/comparison.md](comparison.md).
+Most of those short real-chat rows predate the Gated DeltaNet scan rewrites
+and are dominated by fixed per-request cost; they are kept only because the
+BF16 MTP and 35B-A3B configurations have not been re-measured since. The 27B
+Q8 rows are current. The batch-shaped numbers that are current, and the
+measured llama.cpp SYCL comparison, are in [docs/comparison.md](comparison.md)
+and [docs/comparison-2026-12-08.md](comparison-2026-12-08.md).
 
 Current recommended modes:
 
-- 27B throughput: BF16 + MTP, two cards (auto context 155,648).
+- 27B throughput at BF16 quality: BF16 + MTP, two cards (auto context 155,648).
+- 27B fastest: Q8 + MTP, two cards (74–82 tok/s on code at k = 3–6).
 - 27B maximum context at BF16 quality: BF16 `--no-vision`, two cards (auto
   188,416); with vision, 147,456.
 - 27B maximum context overall: Q8 plain, two cards (262,144).
 - 27B one-card: Q8 plain, conservative 16K context.
-- 35B-A3B: Q8 plain, two cards. MTP currently regresses this workload.
+- 35B-A3B: Q8 plain, two cards. MTP regressed this workload before the
+  multi-row Q8 verify kernel and has not been re-measured since.
 
 ## Priority 0: proof still required
 
@@ -572,16 +575,26 @@ plain greedy):
 | BF16 reasoning | 18.8 | 41.3 | 51.0 | 55.3 | 53.4 |
 | BF16 code edit | 18.7 | 45.5 | 62.3 | 68.1 | 69.4 |
 | BF16 prose | 18.9 | 35.7 | 36.5 | 35.2 | 31.8 |
-| Q8 code | 29.8 | 32.7 | 27.5 | 24.3 | |
-| Q8 code edit | 29.8 | 36.6 | 36.9 | 33.4 | |
-| Q8 prose | 30.1 | 28.3 | 23.3 | 18.3 | |
+| Q8 code (before the multi-row verify kernel) | 29.8 | 32.7 | 27.5 | 24.3 | |
+| Q8 code edit (before) | 29.8 | 36.6 | 36.9 | 33.4 | |
+| Q8 prose (before) | 30.1 | 28.3 | 23.3 | 18.3 | |
+| **Q8 code (2026-12-08)** | **30.9** | **68.0** | **83.8** | **97.4** | **95.6** |
+| **Q8 reasoning** | **30.9** | **62.7** | **75.1** | **79.1** | **76.0** |
+| **Q8 code edit** | **30.8** | **69.2** | **94.4** | **100.5** | **99.0** |
+| **Q8 prose** | **30.7** | **53.8** | **54.3** | **51.0** | **44.6** |
 
-The default `--draft-k` is now 6 (best mean on that corpus). Q8 MTP only
-helps high-acceptance text: its small-T verify GEMVs grow with T, unlike the
-flat BF16 oneDNN GEMMs. Remaining levers: a multi-row Q8 verify GEMV, cheaper
-per-row verify attention (below), a cheaper draft head, and an adaptive draft
-length. 35B-A3B MTP has not been re-measured (the snapshot on this box is the
-unsupported `qwen4_moe` architecture).
+The default `--draft-k` is now 6 (best mean on that corpus). Q8 MTP used to
+help only high-acceptance text, because its small-T verify GEMVs grew with T,
+unlike the flat BF16 oneDNN GEMMs. Two fixes landed on 2026-12-08:
+- Verify blocks of 2–16 rows now run a weight-stationary MMVQ kernel that is
+  bitwise the T=1 kernel per row.
+- Every int8 block dot now compiles to the hardware DP4A instruction.
+
+A 5-row verify now costs about one T=1 step on the large projections, and the
+bold rows are every one bitwise equal to plain greedy (docs/gpu.md, "Q8_0").
+Remaining levers: cheaper per-row verify attention (below), a cheaper draft
+head, and an adaptive draft length. 35B-A3B MTP has not been re-measured
+(the snapshot on this box is the unsupported `qwen4_moe` architecture).
 
 The table predates the fused prefill attention. With it, the code prompt's
 greedy continuation changes at an exact logit tie (generated token 88), and
@@ -617,8 +630,10 @@ batched, 3.98 ms in the loop, and a 0.31 ms DRAM floor (docs/gpu.md).
 
 Policy:
 
-- retain 27B BF16 MTP as the throughput default;
-- leave 27B Q8 and 35B-A3B Q8 plain by default unless per-round cost falls;
+- retain 27B BF16 MTP as the throughput default at BF16 quality;
+- 27B Q8 + MTP is now the fastest mode (74–82 tok/s on a code prompt at
+  k = 3–6, against 31 plain), at Q8 accuracy;
+- leave 35B-A3B Q8 plain by default until its MTP is re-measured;
 - select MTP based on measured acceptance/cost, not model capability alone.
 
 ### Depth-sensitive attention
