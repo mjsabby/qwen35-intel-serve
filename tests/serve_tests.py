@@ -262,6 +262,8 @@ with tempfile.TemporaryDirectory() as _tmp:
     (_ck / "config.json").write_text(json.dumps({"text_config": {
         "hidden_size": 5120, "num_attention_heads": 24, "num_key_value_heads": 4,
         "head_dim": 256, "num_hidden_layers": 64, "full_attention_interval": 4,
+        "linear_num_key_heads": 16, "linear_num_value_heads": 48,
+        "linear_key_head_dim": 128, "linear_value_head_dim": 128,
         "max_position_embeddings": 262144,
         "rope_parameters": {"partial_rotary_factor": 0.25}}}))
     _fake_shard(_ck / "a.safetensors", "model.language_model.", 53_792_000_000)

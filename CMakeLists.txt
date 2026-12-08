@@ -103,6 +103,13 @@ if(QWEN_GPU)
   target_compile_options(qwen-esimd-test PRIVATE ${GPU_SYCL_COMPILE})
   target_link_libraries(qwen-esimd-test PRIVATE qwen_gpu_backend)
 
+  # Gated DeltaNet prefill (sequential and chunked) against an f64 scan.
+  add_executable(qwen-gdn-test
+    tests/gdn_chunk_test.cpp
+  )
+  target_compile_options(qwen-gdn-test PRIVATE ${GPU_SYCL_COMPILE})
+  target_link_libraries(qwen-gdn-test PRIVATE qwen_gpu_backend)
+
   add_library(qwen-intel-serve SHARED
     src/gpu/c_api.cpp
   )

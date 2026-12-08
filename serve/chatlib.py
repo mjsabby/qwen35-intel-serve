@@ -191,21 +191,41 @@ def auto_max_seq(model: str, chunk: int = 1024, spec: bool = False,
     return min(planned, int(cap)) if cap else planned
 
 
+def _gdn_chunk_bytes(t: dict, gpus: int, chunk: int) -> int:
+    """Chunked Gated DeltaNet prefill scratch per card: the backend's
+    per-piece buffers (pieces of at most 512 rows, 32-row chunks, hi/lo
+    bf16 operands) plus the call's bf16 q and k."""
+    gpus = max(1, gpus)
+    nvh = int(t.get("linear_num_value_heads", 0)) // gpus
+    nkh = int(t.get("linear_num_key_heads", 0)) // gpus
+    if (not nvh or int(t.get("linear_key_head_dim", 0)) != 128
+            or int(t.get("linear_value_head_dim", 0)) != 128):
+        return 0
+    rows = min(512, max(32, chunk) // 32 * 32)
+    nc = rows // 32
+    per_head = rows * 4 + nc * (2 * 32 * 32 * 2 + 2 * 32 * 128 * 2 + 32 * 128 * 4
+                                + 2 * 128 * 32 * 2 + 2 * 128 * 128 * 2
+                                + 2 * 32 * 128 * 2)
+    return nvh * per_head + 2 * max(1, chunk) * nkh * 128 * 2
+
+
 def _plan_bf16(d: Path, t: dict, slope: int, chunk: int, spec: bool,
                gpus: int, vision: bool) -> int:
     """BF16 context plan for the tightest card. Calibration (27B, two cards,
     chunk 1024, sealed prewarm at 98,304): text-only static 25.51 GiB/card =
     text/2 + chunk scratch + 0.15 GiB; vision adds its weights + 0.38 GiB of
     4096-patch scratch on device 0; MTP adds its weights/2 + 0.22 GiB
-    (snapshots, verify capture, logits rows). Per token: the KV slope plus the
-    f32 RoPE table row and the decode score scratch; MTP adds the batched
-    verify rows' attention partials (one per 2048 keys deep, so 1024 covers
-    the shallower splits' fixed count)."""
+    (snapshots, verify capture, logits rows); the chunked Gated DeltaNet
+    prefill adds its scratch (~52 MiB/card on 27B). Per token: the KV slope
+    plus the f32 RoPE table row and the decode score scratch; MTP adds the
+    batched verify rows' attention partials (one per 2048 keys deep, so 1024
+    covers the shallower splits' fixed count)."""
     G = 1024 ** 3
     gpus = max(1, gpus)
     groups = _weight_groups(d)
     hidden = int(t.get("hidden_size", 0))
     static = groups["text"] / gpus + max(1, chunk) * hidden * 64 + 0.15 * G
+    static += _gdn_chunk_bytes(t, gpus, chunk)
     if spec:
         static += groups["mtp"] / gpus + 0.22 * G
     card0 = static

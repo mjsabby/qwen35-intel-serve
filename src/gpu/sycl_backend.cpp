@@ -6415,12 +6415,14 @@ kernel void flash_partial(
     // (dv * 32 times per head per token) -- and the scan just loads them.
     void gdn_prep_qk(int dev, const bf16 *QKV, const bf16 *B, const bf16 *A,
                      const float *AL, const float *DT, float *QN, float *KN,
-                     float *Gate, int64_t T, int nkh, int nvh, int dk, int dv)
+                     float *Gate, int64_t T, int nkh, int nvh, int dk, int dv,
+                     bf16 *QH = nullptr, bf16 *KH = nullptr)
     {
         const int64_t kd_all = static_cast<int64_t>(nkh) * dk;
         const int64_t vd_all = static_cast<int64_t>(nvh) * dv;
         const int repeat = nvh / nkh;
         const int wg = dk;
+        const bool bf_out = QH != nullptr;
         qs_[dev].submit([&](sycl::handler &h) {
             sycl::local_accessor<float, 1> buf(dk, h);
             sycl::local_accessor<float, 1> red(wg, h);
@@ -6466,10 +6468,13 @@ kernel void flash_partial(
                     const bf16 qeps(static_cast<float>(qsum) + 1.0e-6f);
                     const bf16 qrn(1.0f /
                                    sycl::sqrt(static_cast<float>(qeps)));
+                    const bf16 qhat(buf[d] * static_cast<float>(qrn));
                     QN[(t * nkh + kh) * dk + d] =
-                        static_cast<float>(
-                            bf16(buf[d] * static_cast<float>(qrn))) *
-                        qscale;
+                        static_cast<float>(qhat) * qscale;
+                    if (bf_out)
+                    {
+                        QH[(t * nkh + kh) * dk + d] = qhat;
+                    }
                     it.barrier(sycl::access::fence_space::local_space);
 
                     const float k =
@@ -6489,17 +6494,25 @@ kernel void flash_partial(
                     const bf16 keps(static_cast<float>(ksum) + 1.0e-6f);
                     const bf16 krn(1.0f /
                                    sycl::sqrt(static_cast<float>(keps)));
-                    KN[(t * nkh + kh) * dk + d] = static_cast<float>(
-                        bf16(buf[d] * static_cast<float>(krn)));
+                    const bf16 khat(buf[d] * static_cast<float>(krn));
+                    KN[(t * nkh + kh) * dk + d] = static_cast<float>(khat);
+                    if (bf_out)
+                    {
+                        KH[(t * nkh + kh) * dk + d] = khat;
+                    }
                 });
         });
     }
 
     // RPL = dk / kSG state rows per lane, CPW columns (subgroups) per group.
+    // gate_T is the row count of the Gate block the pointer is offset into
+    // (its decay half starts gate_T rows in), so a call can finish rows past
+    // a chunked prefix.
     template <int RPL, int CPW>
     void gdn_scan_cols(int dev, const bf16 *QKV, const float *Gate,
                        const float *QN, const float *KN, float *State,
-                       float *Raw, int64_t T, int nkh, int nvh, int dk, int dv)
+                       float *Raw, int64_t T, int nkh, int nvh, int dk, int dv,
+                       int64_t gate_T)
     {
         const int64_t kd_all = static_cast<int64_t>(nkh) * dk;
         const int64_t vd_all = static_cast<int64_t>(nvh) * dv;
@@ -6536,7 +6549,7 @@ kernel void flash_partial(
                             const float *kn = KN + (t * nkh + kh) * dk;
                             const int64_t gi = t * static_cast<int64_t>(nvh) + vh;
                             const float beta = Gate[gi];
-                            const float decay = Gate[T * static_cast<int64_t>(nvh) + gi];
+                            const float decay = Gate[gate_T * static_cast<int64_t>(nvh) + gi];
 
                             float acc = 0.0f;
 #pragma unroll
@@ -6611,6 +6624,558 @@ kernel void flash_partial(
                     const bf16 weighted(static_cast<float>(xh) * NW[d]);
                     Out[base + d] =
                         bf16(static_cast<float>(weighted) * zg);
+                });
+        });
+    }
+
+    // ---- Chunked (WY / UT-transform) Gated DeltaNet prefill ---------------
+    //
+    // The column scan is still token-sequential: a layer's state walks T
+    // dependent steps. The chunked form of the gated delta rule (the FLA
+    // chunk_gated_delta_rule) turns each C-token chunk into small matrix
+    // products for the DPAS engines and leaves only a chunk-to-chunk
+    // dependence. Per (value head, chunk) with chunk-start state S0 [dk x dv]
+    // and in-chunk cumulative log decay gl:
+    //   A_ij = b_i e^{gl_i-gl_j} k_i.k_j (j < i),  Tm = (I + A)^-1
+    //   W = Tm diag(b e^gl) K,  U = Tm diag(b) V,  Delta = U - W S0
+    //   O = qscale (diag(e^gl) Qh S0 + P Delta),
+    //       P_ij = e^{gl_i-gl_j} qh_i.k_j (j <= i)
+    //   S_end = e^{gl_C-1} S0 + Kt^T Delta,  Kt_j = e^{gl_C-1 - gl_j} k_j
+    // gdn_chunk_prep runs per (head, chunk) in parallel: gates, the triangular
+    // inverse, W, U, P, Kt. gdn_chunk_state walks the chunks in order per
+    // (head, 32-column block), carrying the state and recording each chunk's
+    // start state and Delta. gdn_chunk_out computes the outputs in parallel.
+    // q, k and v enter the products as their exact bf16 values; every derived
+    // operand (Tm, W, P, Kt, S, Delta) travels as a bf16 hi + lo pair through
+    // three DPAS passes, which keeps the arithmetic at f32 class. A single
+    // bf16 pass drifts the state by ~3e-3 relative, which decode would
+    // inherit. Every decay factor is e^{gl_i - gl_j} <= 1 (gl never rises).
+    //
+    // The state stays in the column tier's column-major layout, so rows past
+    // the last whole chunk, decode and verify blocks continue from it on the
+    // sequential scan; verify rows therefore stay bitwise equal to T = 1.
+    static constexpr int kGdnC = 32;        // chunk length
+    static constexpr int kGdnBV = 32;       // state columns per sequential work-group
+    static constexpr int64_t kGdnPiece = 512; // rows per chunked call (bounds scratch)
+
+    struct GdnChunkBufs
+    {
+        float *gam; // [nvh][n] in-chunk cumulative log decay
+        bf16 *P;    // [nvh][NC][2][C][C] masked, decayed Qh K^T (hi, lo)
+        bf16 *W;    // [nvh][NC][2][C][dk] -W (hi, lo)
+        float *U;   // [nvh][NC][C][dv]
+        bf16 *Kt;   // [nvh][NC][2][dk][C] decayed K^T (hi, lo)
+        bf16 *Sh;   // [nvh][NC][2][dk][dv] chunk-start state, row-major (hi, lo)
+        bf16 *Vn;   // [nvh][NC][2][C][dv] Delta (hi, lo)
+    };
+
+    // Bytes of GdnChunkBufs for n rows (a multiple of kGdnC), dk = dv = 128.
+    static int64_t gdn_chunk_bytes(int64_t n, int nvh)
+    {
+        const int64_t nc = n / kGdnC;
+        const int64_t per_head = n * 4 + nc * 2 * kGdnC * kGdnC * 2 + nc * 2 * kGdnC * 128 * 2 +
+                                 nc * kGdnC * 128 * 4 + nc * 2 * 128 * kGdnC * 2 + nc * 2 * 128 * 128 * 2 +
+                                 nc * 2 * kGdnC * 128 * 2;
+        return per_head * nvh + 7 * 256; // each region 256-byte aligned
+    }
+
+    static GdnChunkBufs gdn_chunk_carve(void *base, int64_t n, int nvh)
+    {
+        const int64_t nc = n / kGdnC;
+        char *p = static_cast<char *>(base);
+        auto take = [&](int64_t bytes) {
+            char *r = p;
+            p += (bytes + 255) / 256 * 256;
+            return r;
+        };
+        GdnChunkBufs b;
+        b.gam = reinterpret_cast<float *>(take(nvh * n * 4));
+        b.P = reinterpret_cast<bf16 *>(take(nvh * nc * 2 * kGdnC * kGdnC * 2));
+        b.W = reinterpret_cast<bf16 *>(take(nvh * nc * 2 * kGdnC * 128 * 2));
+        b.U = reinterpret_cast<float *>(take(nvh * nc * kGdnC * 128 * 4));
+        b.Kt = reinterpret_cast<bf16 *>(take(nvh * nc * 2 * 128 * kGdnC * 2));
+        b.Sh = reinterpret_cast<bf16 *>(take(nvh * nc * 2 * 128 * 128 * 2));
+        b.Vn = reinterpret_cast<bf16 *>(take(nvh * nc * 2 * kGdnC * 128 * 2));
+        return b;
+    }
+
+    // Chunked prefill for calls of at least ORACLE_GPU_GDN_CHUNK_MIN rows
+    // (default 64); ORACLE_GPU_GDN_CHUNK=0 keeps every call sequential.
+    static bool gdn_chunked(int64_t T, int dk, int dv)
+    {
+        static const bool on = [] {
+            const char *e = std::getenv("ORACLE_GPU_GDN_CHUNK");
+            return !(e && e[0] == '0');
+        }();
+        static const int64_t min_rows = [] {
+            const char *e = std::getenv("ORACLE_GPU_GDN_CHUNK_MIN");
+            return e ? std::max<int64_t>(kGdnC, std::atoll(e)) : int64_t{64};
+        }();
+        return on && dk == 128 && dv == 128 && T >= min_rows;
+    }
+
+    template <int C>
+    void gdn_chunk_prep(int dev, const bf16 *QKV, const bf16 *QH, const bf16 *KH, const bf16 *Bv,
+                        const bf16 *Av, const float *AL, const float *DT, GdnChunkBufs cb, int64_t T,
+                        int nkh, int nvh)
+    {
+        namespace jm = sycl::ext::oneapi::experimental::matrix;
+        constexpr int DK = 128, DV = 128, WG = 128, NS = WG / 16;
+        const int NC = static_cast<int>(T / C);
+        const int repeat = nvh / nkh;
+        const int64_t ldqk = static_cast<int64_t>(nkh) * DK;
+        const int64_t ldv = 2 * ldqk + static_cast<int64_t>(nvh) * DV;
+        qs_[dev].submit([&](sycl::handler &h) {
+            sycl::local_accessor<float, 1> gs(C, h), bs(C, h), ks(C, h);
+            sycl::local_accessor<float, 1> Gs(C * C, h), Ps(NS * 256, h);
+            sycl::local_accessor<bf16, 1> Th(C * C, h), Tl(C * C, h), Bh(C * C, h), Bl(C * C, h);
+            h.parallel_for(
+                sycl::nd_range<1>(static_cast<size_t>(nvh) * NC * WG, WG),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                    auto sg = it.get_sub_group();
+                    const int gid = static_cast<int>(it.get_group(0));
+                    const int vh = gid / NC, n = gid % NC;
+                    const int kh = vh / repeat;
+                    const int tid = static_cast<int>(it.get_local_id(0));
+                    const int sgid = static_cast<int>(sg.get_group_id()[0]);
+                    const int lane = static_cast<int>(sg.get_local_id()[0]);
+                    const int64_t t0 = static_cast<int64_t>(n) * C;
+                    float *gsp = &gs[0];
+                    float *bsp = &bs[0];
+                    float *Gp = &Gs[0];
+                    float *Pp = &Ps[0];
+                    bf16 *Thp = &Th[0];
+                    bf16 *Tlp = &Tl[0];
+                    bf16 *Bhp = &Bh[0];
+                    bf16 *Blp = &Bl[0];
+                    // 1) gates (the column tier's expressions) and the in-chunk
+                    // cumulative log decay
+                    float g = 0.0f, beta = 0.0f;
+                    if (tid < C)
+                    {
+                        const int64_t t = t0 + tid;
+                        const float bv = static_cast<float>(Bv[t * nvh + vh]);
+                        beta = static_cast<float>(bf16(1.0f / (1.0f + sycl::exp(-bv))));
+                        const float av = static_cast<float>(Av[t * nvh + vh]) + DT[vh];
+                        const float sp = av > 20.0f ? av : sycl::log(1.0f + sycl::exp(av));
+                        g = -sycl::exp(AL[vh]) * sp;
+                    }
+                    const float cg = sycl::inclusive_scan_over_group(it.get_group(), g, sycl::plus<float>());
+                    if (tid < C)
+                    {
+                        gsp[tid] = cg;
+                        bsp[tid] = beta;
+                        cb.gam[static_cast<int64_t>(vh) * T + t0 + tid] = cg;
+                    }
+                    // the P tiles below read every gsp entry from other subgroups
+                    it.barrier(sycl::access::fence_space::local_space);
+                    // 2) G = K K^T into SLM, P = Qh K^T masked and decayed to
+                    // global (lower tiles only)
+                    constexpr int NT = C / 16;
+                    for (int ti = sgid; ti < 2 * NT * NT; ti += NS)
+                    {
+                        const bool isG = ti < NT * NT;
+                        const int t2 = ti % (NT * NT);
+                        const int mi = t2 / NT, ni = t2 % NT;
+                        if (ni > mi)
+                        {
+                            continue;
+                        }
+                        jm::joint_matrix<sycl::sub_group, bf16, jm::use::a, 16, 16, jm::layout::row_major> ma;
+                        jm::joint_matrix<sycl::sub_group, bf16, jm::use::b, 16, 16, jm::layout::col_major> mb;
+                        jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 16, 16> mc;
+                        jm::joint_matrix_fill(sg, mc, 0.0f);
+                        const bf16 *Asrc = (isG ? KH : QH) + (t0 + mi * 16) * ldqk + kh * DK;
+                        const bf16 *Bsrc = KH + (t0 + ni * 16) * ldqk + kh * DK;
+#pragma unroll
+                        for (int kk = 0; kk < DK / 16; ++kk)
+                        {
+                            jm::joint_matrix_load(sg, ma, sycl::global_ptr<const bf16>(Asrc + kk * 16), ldqk);
+                            jm::joint_matrix_load(sg, mb, sycl::global_ptr<const bf16>(Bsrc + kk * 16), ldqk);
+                            jm::joint_matrix_mad(sg, mc, ma, mb, mc);
+                        }
+                        if (isG)
+                        {
+                            jm::joint_matrix_store(sg, mc, sycl::local_ptr<float>(Gp + mi * 16 * C + ni * 16), C,
+                                                   jm::layout::row_major);
+                        }
+                        else
+                        {
+                            float *ps = Pp + sgid * 256;
+                            jm::joint_matrix_store(sg, mc, sycl::local_ptr<float>(ps), 16, jm::layout::row_major);
+                            sycl::group_barrier(sg);
+                            bf16 *Pg = cb.P + (static_cast<int64_t>(vh) * NC + n) * 2 * C * C;
+                            for (int e = lane; e < 256; e += 16)
+                            {
+                                const int i = mi * 16 + e / 16, j = ni * 16 + e % 16;
+                                const float pv = (j <= i) ? sycl::exp(gsp[i] - gsp[j]) * ps[e] : 0.0f;
+                                const bf16 ph(pv);
+                                Pg[i * C + j] = ph;
+                                Pg[C * C + i * C + j] = bf16(pv - static_cast<float>(ph));
+                            }
+                            sycl::group_barrier(sg);
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    // 3) A = strict-lower(beta_i e^{gl_i-gl_j} G_ij)
+                    if (tid < C)
+                    {
+                        ks[tid] = sycl::exp(gsp[C - 1] - gsp[tid]);
+                    }
+                    for (int idx = tid; idx < C * C; idx += WG)
+                    {
+                        const int i = idx / C, j = idx % C;
+                        Gp[idx] = (j < i) ? bsp[i] * sycl::exp(gsp[i] - gsp[j]) * Gp[idx] : 0.0f;
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    // 4) Tm = (I + A)^-1 by forward substitution, one lane per
+                    // column; scaled copies diag(b e^gl) and diag(b) as hi/lo
+                    if (tid < C)
+                    {
+                        const int j = tid;
+                        float x[C];
+#pragma unroll
+                        for (int k = 0; k < C; ++k)
+                        {
+                            x[k] = (k == j) ? 1.0f : 0.0f;
+                        }
+#pragma unroll
+                        for (int i = 1; i < C; ++i)
+                        {
+                            float acc = 0.0f;
+#pragma unroll
+                            for (int k = 0; k < i; ++k)
+                            {
+                                acc = sycl::fma(Gp[i * C + k], x[k], acc);
+                            }
+                            x[i] = (i > j) ? -acc : x[i];
+                        }
+                        const float cs = bsp[j] * sycl::exp(gsp[j]);
+                        const float cbeta = bsp[j];
+#pragma unroll
+                        for (int i = 0; i < C; ++i)
+                        {
+                            const float ts = x[i] * cs;
+                            const bf16 tsh(ts);
+                            Thp[i * C + j] = tsh;
+                            Tlp[i * C + j] = bf16(ts - static_cast<float>(tsh));
+                            const float tb = x[i] * cbeta;
+                            const bf16 tbh(tb);
+                            Bhp[i * C + j] = tbh;
+                            Blp[i * C + j] = bf16(tb - static_cast<float>(tbh));
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    // 5) W = Ts K (negated, hi/lo), U = Tb V (f32)
+                    bf16 *Wg = cb.W + (static_cast<int64_t>(vh) * NC + n) * 2 * C * DK;
+                    float *Ug = cb.U + (static_cast<int64_t>(vh) * NC + n) * C * DV;
+                    float *scr = Pp + sgid * 256;
+                    for (int ti = sgid; ti < 2 * NT * (DK / 16); ti += NS)
+                    {
+                        const bool isW = ti < NT * (DK / 16);
+                        const int t2 = ti % (NT * (DK / 16));
+                        const int mi = t2 / (DK / 16), ni = t2 % (DK / 16);
+                        jm::joint_matrix<sycl::sub_group, bf16, jm::use::a, 16, 16, jm::layout::row_major> ah, al;
+                        jm::joint_matrix<sycl::sub_group, bf16, jm::use::b, 16, 16, jm::layout::row_major> mb;
+                        jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 16, 16> mc;
+                        jm::joint_matrix_fill(sg, mc, 0.0f);
+                        const bf16 *Ah = isW ? Thp : Bhp;
+                        const bf16 *Al = isW ? Tlp : Blp;
+                        for (int kk = 0; kk <= mi; ++kk)
+                        {
+                            const bf16 *Bsrc = isW ? (KH + (t0 + kk * 16) * ldqk + kh * DK + ni * 16)
+                                                   : (QKV + (t0 + kk * 16) * ldv + 2 * ldqk + vh * DV + ni * 16);
+                            jm::joint_matrix_load(sg, mb, sycl::global_ptr<const bf16>(Bsrc), isW ? ldqk : ldv);
+                            jm::joint_matrix_load(sg, ah, sycl::local_ptr<const bf16>(Ah + mi * 16 * C + kk * 16), C);
+                            jm::joint_matrix_mad(sg, mc, ah, mb, mc);
+                            jm::joint_matrix_load(sg, al, sycl::local_ptr<const bf16>(Al + mi * 16 * C + kk * 16), C);
+                            jm::joint_matrix_mad(sg, mc, al, mb, mc);
+                        }
+                        if (isW)
+                        {
+                            jm::joint_matrix_store(sg, mc, sycl::local_ptr<float>(scr), 16, jm::layout::row_major);
+                            sycl::group_barrier(sg);
+                            for (int e = lane; e < 256; e += 16)
+                            {
+                                const int r = e / 16, c = e % 16;
+                                const float w = -scr[e];
+                                const bf16 wh(w);
+                                const int64_t o = static_cast<int64_t>(mi * 16 + r) * DK + ni * 16 + c;
+                                Wg[o] = wh;
+                                Wg[C * DK + o] = bf16(w - static_cast<float>(wh));
+                            }
+                            sycl::group_barrier(sg);
+                        }
+                        else
+                        {
+                            jm::joint_matrix_store(sg, mc, sycl::global_ptr<float>(Ug + mi * 16 * DV + ni * 16), DV,
+                                                   jm::layout::row_major);
+                        }
+                    }
+                    // 6) Kt^T [dk][C] (hi/lo)
+                    bf16 *Kg = cb.Kt + (static_cast<int64_t>(vh) * NC + n) * 2 * DK * C;
+                    for (int idx = tid; idx < DK * C; idx += WG)
+                    {
+                        const int tok = idx / DK, dim = idx % DK;
+                        const float v = ks[tok] * static_cast<float>(KH[(t0 + tok) * ldqk + kh * DK + dim]);
+                        const bf16 vh16(v);
+                        Kg[dim * C + tok] = vh16;
+                        Kg[DK * C + dim * C + tok] = bf16(v - static_cast<float>(vh16));
+                    }
+                });
+        });
+    }
+
+    // Sequential over chunks; one work-group per (head, BV state columns),
+    // each subgroup holding 16 state rows x BV columns in accumulators. The
+    // state is read from and written back to the column tier's layout.
+    template <int C, int BV>
+    void gdn_chunk_state(int dev, GdnChunkBufs cb, float *St, int64_t T, int nvh)
+    {
+        namespace jm = sycl::ext::oneapi::experimental::matrix;
+        constexpr int DK = 128, DV = 128, WG = 128, NS = WG / 16;
+        constexpr int NT = C / 16, NB = BV / 16;
+        const int NC = static_cast<int>(T / C);
+        qs_[dev].submit([&](sycl::handler &h) {
+            sycl::local_accessor<float, 1> Sf(DK * BV, h), Vf(C * BV, h), gs(C, h);
+            sycl::local_accessor<bf16, 1> Sh(DK * BV, h), Sl(DK * BV, h), Vh(C * BV, h), Vl(C * BV, h);
+            h.parallel_for(
+                sycl::nd_range<1>(static_cast<size_t>(nvh) * (DV / BV) * WG, WG),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                    auto sg = it.get_sub_group();
+                    const int gid = static_cast<int>(it.get_group(0));
+                    const int vh = gid / (DV / BV), v0 = (gid % (DV / BV)) * BV;
+                    const int tid = static_cast<int>(it.get_local_id(0));
+                    const int sgid = static_cast<int>(sg.get_group_id()[0]);
+                    float *Sfp = &Sf[0];
+                    float *Vfp = &Vf[0];
+                    float *gsp = &gs[0];
+                    bf16 *Shp = &Sh[0];
+                    bf16 *Slp = &Sl[0];
+                    bf16 *Vhp = &Vh[0];
+                    bf16 *Vlp = &Vl[0];
+                    using Acc = jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 16, 16>;
+                    using MA = jm::joint_matrix<sycl::sub_group, bf16, jm::use::a, 16, 16, jm::layout::row_major>;
+                    using MB = jm::joint_matrix<sycl::sub_group, bf16, jm::use::b, 16, 16, jm::layout::row_major>;
+                    Acc S[NB];
+                    // column-major per head: element (row j, column d) at
+                    // d * DK + j; transposed through SLM (no column-major
+                    // accumulator load/store at this shape)
+                    float *Sg = St + static_cast<int64_t>(vh) * DK * DV;
+                    for (int idx = tid; idx < DK * BV; idx += WG)
+                    {
+                        const int c = idx / DK, j = idx % DK;
+                        Sfp[j * BV + c] = Sg[static_cast<int64_t>(v0 + c) * DK + j];
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+                    for (int c = 0; c < NB; ++c)
+                    {
+                        jm::joint_matrix_load(sg, S[c], sycl::local_ptr<float>(Sfp + (sgid * 16) * BV + c * 16), BV,
+                                              jm::layout::row_major);
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    for (int n = 0; n < NC; ++n)
+                    {
+                        const int64_t t0 = static_cast<int64_t>(n) * C;
+                        const int64_t cn = static_cast<int64_t>(vh) * NC + n;
+#pragma unroll
+                        for (int c = 0; c < NB; ++c)
+                        {
+                            jm::joint_matrix_store(sg, S[c], sycl::local_ptr<float>(Sfp + (sgid * 16) * BV + c * 16),
+                                                   BV, jm::layout::row_major);
+                        }
+                        if (tid < C)
+                        {
+                            gsp[tid] = cb.gam[static_cast<int64_t>(vh) * T + t0 + tid];
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+                        // record the chunk-start state (hi/lo) for the output pass
+                        bf16 *Shg = cb.Sh + cn * 2 * DK * DV;
+                        for (int idx = tid; idx < DK * BV; idx += WG)
+                        {
+                            const float v = Sfp[idx];
+                            const bf16 hh(v);
+                            const bf16 ll(v - static_cast<float>(hh));
+                            Shp[idx] = hh;
+                            Slp[idx] = ll;
+                            const int64_t go = static_cast<int64_t>(idx / BV) * DV + v0 + idx % BV;
+                            Shg[go] = hh;
+                            Shg[DK * DV + go] = ll;
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+                        // Delta = U - W S
+                        const bf16 *Wg = cb.W + cn * 2 * C * DK;
+                        const float *Ug = cb.U + cn * C * DV;
+                        for (int ti = sgid; ti < NT * NB; ti += NS)
+                        {
+                            const int mi = ti / NB, ni = ti % NB;
+                            Acc va;
+                            jm::joint_matrix_load(sg, va,
+                                                  sycl::global_ptr<const float>(Ug + mi * 16 * DV + v0 + ni * 16), DV,
+                                                  jm::layout::row_major);
+                            MA ah, al;
+                            MB bh, bl;
+#pragma unroll
+                            for (int kk = 0; kk < DK / 16; ++kk)
+                            {
+                                jm::joint_matrix_load(sg, bh, sycl::local_ptr<const bf16>(Shp + kk * 16 * BV + ni * 16),
+                                                      BV);
+                                jm::joint_matrix_load(sg, ah, sycl::global_ptr<const bf16>(Wg + mi * 16 * DK + kk * 16),
+                                                      DK);
+                                jm::joint_matrix_mad(sg, va, ah, bh, va);
+                                jm::joint_matrix_load(sg, bl, sycl::local_ptr<const bf16>(Slp + kk * 16 * BV + ni * 16),
+                                                      BV);
+                                jm::joint_matrix_load(
+                                    sg, al, sycl::global_ptr<const bf16>(Wg + C * DK + mi * 16 * DK + kk * 16), DK);
+                                jm::joint_matrix_mad(sg, va, ah, bl, va);
+                                jm::joint_matrix_mad(sg, va, al, bh, va);
+                            }
+                            jm::joint_matrix_store(sg, va, sycl::local_ptr<float>(Vfp + mi * 16 * BV + ni * 16), BV,
+                                                   jm::layout::row_major);
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+                        bf16 *Vng = cb.Vn + cn * 2 * C * DV;
+                        for (int idx = tid; idx < C * BV; idx += WG)
+                        {
+                            const float v = Vfp[idx];
+                            const bf16 hh(v);
+                            const bf16 ll(v - static_cast<float>(hh));
+                            Vhp[idx] = hh;
+                            Vlp[idx] = ll;
+                            const int64_t go = static_cast<int64_t>(idx / BV) * DV + v0 + idx % BV;
+                            Vng[go] = hh;
+                            Vng[C * DV + go] = ll;
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+                        // S = e^{gl_C-1} S + Kt^T Delta
+                        const bf16 *Kg = cb.Kt + cn * 2 * DK * C;
+                        const float dc = sycl::exp(gsp[C - 1]);
+#pragma unroll
+                        for (int c = 0; c < NB; ++c)
+                        {
+                            jm::joint_matrix_apply(sg, S[c], [=](float &x) { x *= dc; });
+                            MA ah, al;
+                            MB bh, bl;
+#pragma unroll
+                            for (int kk = 0; kk < NT; ++kk)
+                            {
+                                jm::joint_matrix_load(sg, ah,
+                                                      sycl::global_ptr<const bf16>(Kg + (sgid * 16) * C + kk * 16), C);
+                                jm::joint_matrix_load(sg, bh, sycl::local_ptr<const bf16>(Vhp + kk * 16 * BV + c * 16),
+                                                      BV);
+                                jm::joint_matrix_mad(sg, S[c], ah, bh, S[c]);
+                                jm::joint_matrix_load(
+                                    sg, al, sycl::global_ptr<const bf16>(Kg + DK * C + (sgid * 16) * C + kk * 16), C);
+                                jm::joint_matrix_load(sg, bl, sycl::local_ptr<const bf16>(Vlp + kk * 16 * BV + c * 16),
+                                                      BV);
+                                jm::joint_matrix_mad(sg, S[c], ah, bl, S[c]);
+                                jm::joint_matrix_mad(sg, S[c], al, bh, S[c]);
+                            }
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+                    }
+#pragma unroll
+                    for (int c = 0; c < NB; ++c)
+                    {
+                        jm::joint_matrix_store(sg, S[c], sycl::local_ptr<float>(Sfp + (sgid * 16) * BV + c * 16), BV,
+                                               jm::layout::row_major);
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    for (int idx = tid; idx < DK * BV; idx += WG)
+                    {
+                        const int c = idx / DK, j = idx % DK;
+                        Sg[static_cast<int64_t>(v0 + c) * DK + j] = Sfp[j * BV + c];
+                    }
+                });
+        });
+    }
+
+    // Outputs per (head, chunk), rounded to bf16 into the column tier's Raw
+    // layout for gdn_out_norm.
+    template <int C>
+    void gdn_chunk_out(int dev, const bf16 *QH, GdnChunkBufs cb, float *Raw, int64_t T, int nkh, int nvh)
+    {
+        namespace jm = sycl::ext::oneapi::experimental::matrix;
+        constexpr int DK = 128, DV = 128, WG = 128, NS = WG / 16;
+        constexpr int NT = C / 16;
+        const int NC = static_cast<int>(T / C);
+        const int repeat = nvh / nkh;
+        const int64_t ldqk = static_cast<int64_t>(nkh) * DK;
+        const float qscale = 1.0f / std::sqrt(static_cast<float>(DK));
+        qs_[dev].submit([&](sycl::handler &h) {
+            sycl::local_accessor<float, 1> scr(NS * 512, h), gs(C, h);
+            h.parallel_for(
+                sycl::nd_range<1>(static_cast<size_t>(nvh) * NC * WG, WG),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                    auto sg = it.get_sub_group();
+                    const int gid = static_cast<int>(it.get_group(0));
+                    const int vh = gid / NC, n = gid % NC;
+                    const int kh = vh / repeat;
+                    const int tid = static_cast<int>(it.get_local_id(0));
+                    const int sgid = static_cast<int>(sg.get_group_id()[0]);
+                    const int lane = static_cast<int>(sg.get_local_id()[0]);
+                    const int64_t t0 = static_cast<int64_t>(n) * C;
+                    const int64_t cn = static_cast<int64_t>(vh) * NC + n;
+                    float *gsp = &gs[0];
+                    float *s0 = &scr[0] + sgid * 512;
+                    float *s1 = s0 + 256;
+                    if (tid < C)
+                    {
+                        gsp[tid] = cb.gam[static_cast<int64_t>(vh) * T + t0 + tid];
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    using Acc = jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 16, 16>;
+                    using MA = jm::joint_matrix<sycl::sub_group, bf16, jm::use::a, 16, 16, jm::layout::row_major>;
+                    using MB = jm::joint_matrix<sycl::sub_group, bf16, jm::use::b, 16, 16, jm::layout::row_major>;
+                    const bf16 *Shg = cb.Sh + cn * 2 * DK * DV;
+                    const bf16 *Vng = cb.Vn + cn * 2 * C * DV;
+                    const bf16 *Pg = cb.P + cn * 2 * C * C;
+                    for (int ti = sgid; ti < NT * (DV / 16); ti += NS)
+                    {
+                        const int mi = ti / (DV / 16), ni = ti % (DV / 16);
+                        Acc ob, pv;
+                        jm::joint_matrix_fill(sg, ob, 0.0f);
+                        jm::joint_matrix_fill(sg, pv, 0.0f);
+                        MA qa, ah, al;
+                        MB bh, bl;
+#pragma unroll
+                        for (int kk = 0; kk < DK / 16; ++kk)
+                        {
+                            jm::joint_matrix_load(
+                                sg, qa, sycl::global_ptr<const bf16>(QH + (t0 + mi * 16) * ldqk + kh * DK + kk * 16),
+                                ldqk);
+                            jm::joint_matrix_load(sg, bh, sycl::global_ptr<const bf16>(Shg + kk * 16 * DV + ni * 16),
+                                                  DV);
+                            jm::joint_matrix_mad(sg, ob, qa, bh, ob);
+                            jm::joint_matrix_load(
+                                sg, bl, sycl::global_ptr<const bf16>(Shg + DK * DV + kk * 16 * DV + ni * 16), DV);
+                            jm::joint_matrix_mad(sg, ob, qa, bl, ob);
+                        }
+                        for (int kk = 0; kk <= mi; ++kk)
+                        {
+                            jm::joint_matrix_load(sg, ah, sycl::global_ptr<const bf16>(Pg + mi * 16 * C + kk * 16), C);
+                            jm::joint_matrix_load(sg, bh, sycl::global_ptr<const bf16>(Vng + kk * 16 * DV + ni * 16),
+                                                  DV);
+                            jm::joint_matrix_mad(sg, pv, ah, bh, pv);
+                            jm::joint_matrix_load(sg, al,
+                                                  sycl::global_ptr<const bf16>(Pg + C * C + mi * 16 * C + kk * 16), C);
+                            jm::joint_matrix_load(
+                                sg, bl, sycl::global_ptr<const bf16>(Vng + C * DV + kk * 16 * DV + ni * 16), DV);
+                            jm::joint_matrix_mad(sg, pv, ah, bl, pv);
+                            jm::joint_matrix_mad(sg, pv, al, bh, pv);
+                        }
+                        jm::joint_matrix_store(sg, ob, sycl::local_ptr<float>(s0), 16, jm::layout::row_major);
+                        jm::joint_matrix_store(sg, pv, sycl::local_ptr<float>(s1), 16, jm::layout::row_major);
+                        sycl::group_barrier(sg);
+                        for (int e = lane; e < 256; e += 16)
+                        {
+                            const int i = mi * 16 + e / 16, c = ni * 16 + e % 16;
+                            const float o = qscale * (sycl::exp(gsp[i]) * s0[e] + s1[e]);
+                            Raw[((t0 + i) * nvh + vh) * DV + c] = static_cast<float>(bf16(o));
+                        }
+                        sycl::group_barrier(sg);
+                    }
                 });
         });
     }
@@ -6879,25 +7444,66 @@ kernel void flash_partial(
             float *KN = as_f32m(gdn_kn_[sd]);
             float *RAW = as_f32m(gdn_raw_[sd]);
             float *GATE = as_f32m(gdn_gate_[sd]);
-            gdn_prep_qk(dev, QKV, as_bf16(beta_bf16), as_bf16(a_bf16), as_f32(A_log_f32),
-                        as_f32(dt_bias_f32), QN, KN, GATE, T, nkh, nvh, dk, dv);
-            float *St = as_f32m(state_f32);
-            switch (dk / kSG)
+            const bf16 *Bb = as_bf16(beta_bf16);
+            const bf16 *Ab = as_bf16(a_bf16);
+            const float *AL = as_f32(A_log_f32);
+            const float *DT = as_f32(dt_bias_f32);
+            // Whole kGdnC-row chunks of a long enough call run chunked.
+            const int64_t Tc = gdn_chunked(T, dk, dv) ? T / kGdnC * kGdnC : 0;
+            bf16 *QH = nullptr;
+            bf16 *KH = nullptr;
+            if (Tc > 0)
             {
-            case 1:
-                gdn_scan_cols<1, kGdnCols>(dev, QKV, GATE, QN, KN, St, RAW, T, nkh, nvh, dk, dv);
-                break;
-            case 2:
-                gdn_scan_cols<2, kGdnCols>(dev, QKV, GATE, QN, KN, St, RAW, T, nkh, nvh, dk, dv);
-                break;
-            case 4:
-                gdn_scan_cols<4, kGdnCols>(dev, QKV, GATE, QN, KN, St, RAW, T, nkh, nvh, dk, dv);
-                break;
-            case 8:
-                gdn_scan_cols<8, kGdnCols>(dev, QKV, GATE, QN, KN, St, RAW, T, nkh, nvh, dk, dv);
-                break;
-            default:
-                throw std::runtime_error("gdn_recurrent: unreachable rows/lane");
+                if (gdn_qh_.size() < devs_.size())
+                {
+                    gdn_qh_.resize(devs_.size());
+                    gdn_kh_.resize(devs_.size());
+                    gdn_ck_.resize(devs_.size());
+                }
+                ensure_bytes(dev, gdn_qh_[sd], T * static_cast<int64_t>(nkh) * dk * 2);
+                ensure_bytes(dev, gdn_kh_[sd], T * static_cast<int64_t>(nkh) * dk * 2);
+                ensure_bytes(dev, gdn_ck_[sd], gdn_chunk_bytes(std::min(Tc, kGdnPiece), nvh));
+                QH = as_bf16m(gdn_qh_[sd]);
+                KH = as_bf16m(gdn_kh_[sd]);
+            }
+            gdn_prep_qk(dev, QKV, Bb, Ab, AL, DT, QN, KN, GATE, T, nkh, nvh, dk, dv, QH, KH);
+            float *St = as_f32m(state_f32);
+            const int64_t ldqk = static_cast<int64_t>(nkh) * dk;
+            const int64_t ldv = 2 * ldqk + static_cast<int64_t>(nvh) * dv;
+            for (int64_t r0 = 0; r0 < Tc; r0 += kGdnPiece)
+            {
+                const int64_t n = std::min(kGdnPiece, Tc - r0);
+                const GdnChunkBufs cb = gdn_chunk_carve(gdn_ck_[sd].p, n, nvh);
+                gdn_chunk_prep<kGdnC>(dev, QKV + r0 * ldv, QH + r0 * ldqk, KH + r0 * ldqk, Bb + r0 * nvh,
+                                      Ab + r0 * nvh, AL, DT, cb, n, nkh, nvh);
+                gdn_chunk_state<kGdnC, kGdnBV>(dev, cb, St, n, nvh);
+                gdn_chunk_out<kGdnC>(dev, QH + r0 * ldqk, cb, RAW + r0 * nvh * dv, n, nkh, nvh);
+            }
+            if (Tc < T)
+            {
+                const int64_t n = T - Tc;
+                const bf16 *Q0 = QKV + Tc * ldv;
+                const float *G0 = GATE + Tc * nvh;
+                const float *QN0 = QN + Tc * ldqk;
+                const float *KN0 = KN + Tc * ldqk;
+                float *R0 = RAW + Tc * nvh * dv;
+                switch (dk / kSG)
+                {
+                case 1:
+                    gdn_scan_cols<1, kGdnCols>(dev, Q0, G0, QN0, KN0, St, R0, n, nkh, nvh, dk, dv, T);
+                    break;
+                case 2:
+                    gdn_scan_cols<2, kGdnCols>(dev, Q0, G0, QN0, KN0, St, R0, n, nkh, nvh, dk, dv, T);
+                    break;
+                case 4:
+                    gdn_scan_cols<4, kGdnCols>(dev, Q0, G0, QN0, KN0, St, R0, n, nkh, nvh, dk, dv, T);
+                    break;
+                case 8:
+                    gdn_scan_cols<8, kGdnCols>(dev, Q0, G0, QN0, KN0, St, R0, n, nkh, nvh, dk, dv, T);
+                    break;
+                default:
+                    throw std::runtime_error("gdn_recurrent: unreachable rows/lane");
+                }
             }
             gdn_out_norm(dev, RAW, as_bf16(z_bf16), as_f32(norm_f32),
                          as_bf16m(out_bf16), T, nvh, dv, eps);
@@ -9554,6 +10160,8 @@ kernel void flash_partial(
     int gdn_tier_ = 2;               // 0 device-memory reference, 1 SLM, 2 column-parallel
     std::vector<Buf> gdn_qn_, gdn_kn_, gdn_raw_; // column-tier stage buffers
     std::vector<Buf> gdn_gate_;                  // column tier: [beta | decay] per (t, value head)
+    std::vector<Buf> gdn_qh_, gdn_kh_;           // chunked GDN: bf16 normalized q, k
+    std::vector<Buf> gdn_ck_;                    // chunked GDN: GdnChunkBufs for one piece
     std::vector<Buf> top2_;
     // Fused XMX flash attention (k=v global prefill): K'/V'^T key-slab
     // (bounded, ORACLE_FUSED_SLAB keys) + per-row (O, m, l) running state
