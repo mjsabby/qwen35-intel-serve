@@ -229,7 +229,7 @@
   - **Gate:** f64 oracle check on 0.8B; chunk-invariance test; rerun determinism.
   - **Result:** 🟡 **Hoist landed, SG=16 not yet.** `gdn_prep_qk` (already launched, so no extra launch per layer) now writes `[β | decay]` per (token, value head) into a small staging buffer and the scan loads them, instead of evaluating sigmoid + softplus + 3 exp in every lane of every column. Same expressions → **bitwise identical**: 9B all-position logits at 1 and 2 cards (2 value heads per key head) and 27B final logits after a 2048-token prefill (3 per key head) vs a baseline worktree build. **Same-session 27B A/B: pp512 1,661 → 1,781 (+7.2%), pp2048 1,991 → 2,123 tok/s (+6.6%)**; decode unchanged (19.22). The SG=16/CPW=8 variant changes the reduction order (not bitwise) and is still to be measured.
 
-- [ ] **4.2 Implement Chunked WY-Form Gated DeltaNet Prefill (`C=32` split-BF16 or `C=64` XMX)**
+- [~] **4.2 Implement Chunked WY-Form Gated DeltaNet Prefill (`C=32` split-BF16 or `C=64` XMX)**
   - **Target:** `src/gpu/sycl_backend.cpp`, `src/gpu/gpu_model.cpp` (pre-allocated ~64–100 MiB scratch)
   - **Change:** Port the chunkwise WY matrix-form delta rule (modeled on `llama.cpp` CUDA `gated-delta-net-mma.cu` / `vllm` FLA + Opus/Neon B70 prototypes):
     - Use **3-term hi/lo split-BF16 XMX** (Opus: `5.4e-6` output / `6.0e-6` state error vs f64 — avoids plain BF16's `3.3e-3` state drift into decode!) OR fp32-accumulated XMX with block-16 triangular inverse.
@@ -237,7 +237,37 @@
     - Preserve `ORACLE_GPU_GDN_TIER` selector so tier 2 stays available for A/B & correctness refereeing.
   - **Expected:** 48L GDN prefill @ T=2048: **`276 ms → ~75–85 ms` (v1, 3.25×)** → **`~35–45 ms` (v2 w/ block-16 inv, ~6–7×)**.
   - **Gate:** Max state & output error ≤ `1e-5` vs f64 reference; 0.8B oracle diff; 27B 98K retrieval pass under seal mode 2.
-  - **Result:** _TBD_
+  - **Result:** 🟡 **v1 validated and on by default: 1.6× on the GDN kernels in-engine, 27B pp2048 +5.0%, sealed 98K ingest +3.5%. Short of the estimate, because the baseline scan was cheaper than measured in isolation. v2 levers are open.**
+    - **What shipped.** Calls of ≥ 64 rows run their whole 32-row chunks through three kernels, ported from the Opus prototype with C=32 and 3-pass split-BF16:
+      - `gdn_chunk_prep` (parallel): gates, the triangular inverse, W, U, P, Kt;
+      - `gdn_chunk_state` (sequential over chunks): Δ and the state;
+      - `gdn_chunk_out` (parallel): the outputs.
+      - The state stays in the column tier's column-major layout, so the `T mod 32` tail, decode and verify continue on the sequential scan, and MTP stays bitwise.
+      - Calls run in pieces of ≤ 512 rows. Scratch is ~54 MiB/card on 27B; the planner now counts it and no plan moves (188,416 / 147,456 / 155,648).
+      - `ORACLE_GPU_GDN_CHUNK=0` is the control.
+    - **Accuracy** (`qwen-gdn-test`: engine kernels vs an f64 scan on 27B / 9B / 0.8B head shapes):
+      - state rel-RMS **4.1–4.9e-6**, against 1.5–2.4e-6 for the sequential f32 scan;
+      - the bf16 output is indistinguishable (2.86e-3 both, which is rounding);
+      - reruns are bitwise identical, and so is splitting a call at any 32-row multiple.
+      - 0.8B all-position logits vs the f64 oracle are on par: mean 0.024258 vs 0.024267 sequential, argmax 378/384 both. Max |d| is 0.457 vs 0.345, but per-position errors are symmetric (17 positions worse / 15 better by > 0.05) with no chunk-offset pattern. On a 300-token prompt that exercises the tail, argmax is 297/300 vs 294.
+    - **Speed** (same session, interleaved):
+
+      | | sequential | chunked | change |
+      |---|---:|---:|---:|
+      | 27B two cards, pp512 / pp1024 / pp2048 | 1,853 / 2,450 / 2,603 | 1,905 / 2,558 / 2,732 | +2.8% / +4.4% / +5.0% |
+      | 27B whole chunks (microbatching off), pp2048 | 2,109–2,120 | 2,249–2,259 | +6.6% |
+      | 27B sealed 98K ingest, 4/4 needles both | 49.2 s | 47.5 s | +3.5% |
+      | 9B one card, pp2048 | 5,392 | 5,698 | +5.7% |
+      | 0.8B one card, pp2048 | 25,669 | 27,760 | +8.1% |
+      | 9B two cards, pp2048 | 8,115 | 8,078 | −0.45% (neutral) |
+
+      pp64–pp256 are unchanged and decode is unaffected.
+    - **Why it is short of the estimate.** Device-side profiling tags inside a real 27B prefill put a 1024-row layer call at **1.58 ms sequential and 0.97 ms chunked** (prep 0.33, state 0.43, output 0.21). The prototype measured the sequential scan at 1.9–2.3 ms in isolation, so the true baseline was cheaper; the chunked kernels run ~12% slower in the power-limited engine than alone. Compile flags are not the cause: the prototype built with the engine's `-ffp-model=precise -ffp-contract=off` times the same.
+    - **v2 levers, not done:**
+      - `gdn_chunk_state` is latency-bound: ~13.5 µs per 32-row chunk for under 1 µs of DPAS work, on 96 work-groups, and only half its subgroups work on Δ. Prefetching the next chunk's W/Kt/U and splitting Δ's reduction across all subgroups target ~0.43 → ~0.25 ms.
+      - In `gdn_chunk_prep`, a block-16 DPAS triangular inverse replaces the 32-lane forward substitution.
+      - Together they are worth an estimated −30 to −45 ms per pp2048.
+    - **Review fix:** a latent cross-subgroup race in `gdn_chunk_prep` (decays read before a work-group barrier, inherited from the prototype) is fixed. The fixed build is bitwise identical (27B logits after 2,050 tokens, 0.8B all-position logits).
 
 ---
 
@@ -412,8 +442,8 @@ Update **Actual** as phases are checked off:
 
 | Metric | Baseline (`06e3fe1`) | Pure-BF16 Target (Phases 1–6) | Stretch Target (+Phase 7) | Actual (Validated) |
 |---|---:|---:|---:|---:|
-| **Prefill `T=2048`** | `1,926 tok/s` (`1.06 s`) | **`3,800–4,400 tok/s`** | **`5,500–7,000 tok/s`** (INT8 XMX) | `2,609 tok/s` (Ph 3.2 microbatched prefill hides the cross-card exchange; same-session whole-chunk control `2,122`; Ph 2 SDPA + Ph 4.1 gate hoist before it). `T=65,536`: `1,183 → 1,809` (Ph 2) `→ 2,308 tok/s` (Ph 3.2). Opt-in byte-saving exchanges (`scatter`, `bf16`) were measured before Ph 4.1 and now run whole chunks |
-| **Prefill `98K` real ingest** | `932 tok/s` (`105 s`) | **`2,500–2,900 tok/s`** (`34–39 s`) | **`3,500+ tok/s`** (`<28 s`) | **`1,975 tok/s` (`49.6 s`), sealed, 4/4 needles (Ph 2 + 3.2; same-session whole-chunk `1,686 tok/s`, `58.1 s`). `188K` text-only: `113.3 s` (whole-chunk `129.6 s`)** |
+| **Prefill `T=2048`** | `1,926 tok/s` (`1.06 s`) | **`3,800–4,400 tok/s`** | **`5,500–7,000 tok/s`** (INT8 XMX) | `2,741 tok/s` (Ph 3.2 microbatched prefill hides the cross-card exchange, same-session whole-chunk control `2,122`; Ph 4.2 chunked GDN, same-session sequential-scan control `2,603`; Ph 2 SDPA + Ph 4.1 gate hoist before them). `T=65,536`: `1,183 → 1,809` (Ph 2) `→ 2,308` (Ph 3.2) `→ 2,419 tok/s` (Ph 4.2). Opt-in byte-saving exchanges (`scatter`, `bf16`) were measured before Ph 4.1 and now run whole chunks |
+| **Prefill `98K` real ingest** | `932 tok/s` (`105 s`) | **`2,500–2,900 tok/s`** (`34–39 s`) | **`3,500+ tok/s`** (`<28 s`) | **`2,063 tok/s` (`47.5 s`), sealed, 4/4 needles (Ph 2 + 3.2 + 4.2; same session: sequential GDN `49.2 s`, whole-chunk `58.1 s`). `188K` text-only: `112.2 s` with 4/4 needles (whole-chunk `129.6 s`)** |
 | **Plain `T=1` decode (`512`/`2K`)** | `19.2 tok/s` (`52.1 ms`) | **`20.0–20.6 tok/s`** | **`~24 tok/s`** (`BF12`) | `19.57 / 19.56 tok/s` (7.1b XMX decode attention); at depth `17.51` @ 64K, `17.38` @ 98K, `16.01` @ 188K (ESIMD: `16.96` / `16.30` / `14.43`) |
 | **Speculative decode (code/edit, shallow)** | `33–40 tok/s` (divergent) | **`55–71 tok/s` (bit-exact)** | **`80–100+ tok/s`** (shortlist+tree) | **`55.5` code / `55.3` reasoning / `68.1` edit / `35.2` prose, bit-exact (k=6, Ph 1)** |
 | **Speculative decode (`98K` context)** | `24.1 tok/s` (synth) | **`35–40 tok/s`** (Ph 1) | **`55–68 tok/s`** (7.1+7.2) | **`56.4 tok/s` @ 91.5K real prompt (k=6; `50.2` k=4, `55.9` k=8), bit-exact (Ph 1 + 7.1b XMX decode attention); `54.0 tok/s` @ 147K sealed 155,648 (3.4× plain)** |

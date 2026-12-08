@@ -250,9 +250,9 @@ Measured on 2× B70, oneDNN enabled, strict allocation sealing:
 
 | model/mode | prompt | prefill | decode | acceptance | free VRAM |
 |---|---:|---:|---:|---:|---:|
-| 27B BF16 plain | synthetic T=512 | 1856.4 tok/s | **19.47 tok/s** | — | 5.04 / 6.27 GiB |
-| 27B BF16 plain | synthetic T=2048 | 2609.4 tok/s | **19.53 tok/s** | — | 5.04 / 6.27 GiB |
-| 27B BF16 plain | synthetic T=65,536 | 2307.8 tok/s | **17.45 tok/s** | — | 3.14 / 4.37 GiB |
+| 27B BF16 plain | synthetic T=512 | 1906.8 tok/s | **19.56 tok/s** | — | 4.99 / 6.22 GiB |
+| 27B BF16 plain | synthetic T=2048 | 2740.5 tok/s | **19.55 tok/s** | — | 4.99 / 6.22 GiB |
+| 27B BF16 plain | synthetic T=65,536 | 2418.5 tok/s | **17.50 tok/s** | — | 3.09 / 4.32 GiB |
 | 27B Q8 plain | synthetic T=512 | 1050.0 tok/s | 26.9 tok/s | — | 16.48 / 17.71 GiB |
 | 27B Q8 plain | synthetic T=2048 | 1459.6 tok/s | 29.8 tok/s | — | 16.48 / 17.71 GiB |
 | 9B BF16, 1 GPU | synthetic T=128 | 717.2 tok/s | 30.2 tok/s | — | 13.45 GiB |
@@ -274,19 +274,22 @@ re-measured on the current engine:
 - the hoisted Gated DeltaNet gates;
 - the fused XMX decode attention (64K decode 17.51 tok/s against 16.96 for the
   previous ESIMD kernels in the same session);
-- two-card prefill run as two microbatches that hide the cross-card exchange.
+- two-card prefill run as two microbatches that hide the cross-card exchange;
+- the chunked (WY) Gated DeltaNet prefill.
 
 Microbatching raised those rows from 1780 / 2121 / 1905 to 1856 / 2609 / 2308
-tok/s and does not touch decode. A sealed 98,304-token real ingest takes 49.6
-s, against 58.1 s with microbatching off in the same session and 107.7 s
-before the fused SDPA tier ([VERIFICATION.md](VERIFICATION.md)).
+tok/s, and the chunked Gated DeltaNet prefill to 1907 / 2741 / 2419; neither
+touches decode. A sealed 98,304-token real ingest takes 47.5 s, against 49.2 s
+with the sequential Gated DeltaNet scan in the same session, 58.1 s before
+microbatching and 107.7 s before the fused SDPA tier
+([VERIFICATION.md](VERIFICATION.md)).
 
 [docs/comparison.md](docs/comparison.md) is the head-to-head against the two
 other B70 Qwen engines on this box and against llama.cpp's SYCL backend, all
 on identical token streams. Short version for 27B on two cards: this engine is
-ahead of llama.cpp in every prefill/decode quadrant — 2.0x on BF16 prefill
-since the microbatched prefill (1.46–1.73x in the head-to-head session), 2.3x
-on Q8 prefill, and 1.7–2.2x on decode. The dense BF16 port now
+ahead of llama.cpp in every prefill/decode quadrant — 2.1x on BF16 prefill
+since the microbatched and chunked Gated DeltaNet prefill (1.46–1.73x in the
+head-to-head session), 2.3x on Q8 prefill, and 1.7–2.2x on decode. The dense BF16 port now
 also leads `irun` at every tested model/depth point: 27B reaches **19.57 vs
 19.1 tok/s at 512**, **19.56 vs 18.9 at 2K**, and **17.51 vs 15.70 at 64K**.
 The full 0.8B/2B/9B/27B matrix is in
