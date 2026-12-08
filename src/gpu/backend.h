@@ -423,6 +423,23 @@ class Backend
     virtual void allreduce_round_pair(const Buf &src0, const Buf &src1, const Buf &dst0, const Buf &dst1,
                                       int64_t n) = 0;
 
+    // allreduce_round_pair split in two for overlapped prefill (two cards).
+    // begin enqueues both cards' pulls of the peer's f32 partials over
+    // elements [off, off + n) on copy queues, once each compute queue reaches
+    // this point; end makes both compute queues wait for those pulls and
+    // writes the fused add + bf16 round to dst[off, off + n). Compute work
+    // enqueued between the two -- touching neither src nor dst in that range
+    // -- runs while the link transfers. Same operands, same single rounding:
+    // bitwise allreduce_round_pair. Slots 0 and 1 may be in flight at once,
+    // over disjoint ranges. Available when allreduce_split() (two cards on the
+    // default full-width exchange); the staging must already cover
+    // [0, off + n), which an allreduce_round_pair over the whole chunk
+    // guarantees.
+    virtual bool allreduce_split() const = 0;
+    virtual void allreduce_round_begin(int slot, const Buf &src0, const Buf &src1, int64_t off, int64_t n) = 0;
+    virtual void allreduce_round_end(int slot, const Buf &src0, const Buf &src1, const Buf &dst0, const Buf &dst1,
+                                     int64_t off, int64_t n) = 0;
+
     // Round f32 buffer to bf16 buffer (RNE), [n].
     virtual void round_to_bf16(int dev, const Buf &f32_in, const Buf &bf16_out, int64_t n) = 0;
     // Exact widening of bf16 storage to f32, [n]. Used by Qwen's router:

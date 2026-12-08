@@ -267,6 +267,7 @@ class GpuModel
     int64_t mtp_cache_len_ = 0;
     int64_t logits_rows_ = 1;
     int64_t verify_rows_ = 0; // rows of the captured verify block, 0 = none
+    bool microbatch_off_ = false; // prewarm's whole-chunk pass
 
     std::vector<Mat> embed_;
     std::vector<Mat> head_;
@@ -316,6 +317,25 @@ class GpuModel
                       const int64_t *positions3 = nullptr,
                       const int32_t *media_rows = nullptr,
                       bool verify = false);
+    // mixer_rows stages of a full-attention layer.
+    static constexpr int kAttnPre = 1;  // norm, projections, RoPE, cache write
+    static constexpr int kAttnCore = 2; // attention
+    static constexpr int kAttnPost = 4; // gate, out-projection
+    static constexpr int kMixAll = kAttnPre | kAttnCore | kAttnPost;
+    void mixer_rows(LayerBufs &l, int64_t r0, int64_t T, bool verify,
+                    bool capture,
+                    const std::vector<const Buf *> &chunk_rope,
+                    const std::vector<int64_t> &rope_pos0,
+                    int stages = kMixAll);
+    void mlp_rows(LayerBufs &l, int64_t r0, int64_t T);
+    Scratch scratch_rows(int d, int64_t r0) const;
+    bool microbatch(int64_t T, bool verify) const;
+    static int64_t microbatch_min_rows();
+    static int64_t microbatch_attn_depth();
+    void reduce_begin(int slot, int64_t r0, int64_t T);
+    void reduce_end(int slot, int64_t r0, int64_t T);
+    void add_residual(int64_t r0, int64_t T);
+    void post_norm_rows(LayerBufs &l, int64_t r0, int64_t T);
     void verify_block(const std::vector<int32_t> &ids);
     void attention_decode_rows(int dev, const Buf &q, const Buf &k_cache,
                                const Buf &v_cache, const Buf &out, int64_t T,
