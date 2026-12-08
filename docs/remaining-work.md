@@ -203,7 +203,10 @@ held, i.e. driver-side growth (most likely the compiled prefill-attention
 partitions, one per new context length), which the 0.5 GiB reserve covers.
 With microbatched two-card prefill and the XMX decode kernel, the 188,416
 text-only gate ingests in 116.8 s (per-chunk 2,056 → 1,371 tok/s), decodes at
-15.96 tok/s at 188K, recovers 4/4 and leaves 0.59 GiB free after prewarm.
+15.96 tok/s at 188K, recovers 4/4 and leaves 0.59 GiB free after prewarm. The
+chunked Gated DeltaNet prefill takes it to 112.2 s (2,150 → 1,416 tok/s per
+chunk), 4/4, with 0.54 GiB free after prewarm (its ~52 MiB of scratch, which
+the planner now counts without moving the plan).
 MTP at 155,648 keeps greedy MTP bitwise equal to plain decoding on a
 147,360-token prompt (25.64 vs 14.65 tok/s, acceptance 0.74). Retrieval asks
 each needle after a reset and a full re-prefill: a Gated DeltaNet cache cannot
@@ -294,6 +297,15 @@ here, and is the next big step if prefill needs more: it replaces the scan
 with GEMMs the DPAS engines can eat, at the cost of a different algorithm and
 a full correctness campaign.
 
+**Update (2026-12-08): the chunked form is implemented** and is the default
+for prefill calls of at least 64 rows (`gdn_chunk_prep` / `_state` / `_out`,
+[docs/gpu.md](gpu.md)). Its state comes within 4–5e-6 of an f64 scan, against
+1.5–2.4e-6 for the sequential f32 scan. Inside a real 27B prefill a 1024-row
+layer call costs 0.97 ms against 1.58 ms; pp2048 is +5% and a sealed 98K ingest
++3.5%. The sequential state kernel is latency-bound (~13.5 µs per 32-row
+chunk for under 1 µs of DPAS work), and that is the next lever
+([OPTIMIZATIONS_PLAN.md](../OPTIMIZATIONS_PLAN.md), 4.2).
+
 Cheaper levers on the current kernel:
 
 - the two state passes per token are still separate read-modify-writes; fusing
@@ -318,8 +330,9 @@ Re-profiled at 964 ms per pp2048 (after the fused SDPA and the GDN gate
 hoist), the MLP was 46%, the reduction 32%, the scan 20% and the GDN
 projections 16%. Every prefill GEMM already runs at 108–141 TF/s per card
 ([OPTIMIZATIONS_PLAN.md](../OPTIMIZATIONS_PLAN.md), 6.2). Microbatching has
-since hidden most of the reduction (pp2048 965 → 789 ms), which leaves the
-Gated DeltaNet scan as the largest piece that is not a matmul.
+since hidden most of the reduction (pp2048 965 → 789 ms), which left the
+Gated DeltaNet scan as the largest piece that is not a matmul; the chunked
+form now runs it (pp2048 787 → 750 ms).
 
 ### Cross-card reduction — partly done, the interesting part is open
 

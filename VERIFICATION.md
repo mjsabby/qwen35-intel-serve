@@ -142,6 +142,43 @@ launch at every depth from 16K to 188K, while 1024-row halves of a 2048-row
 chunk cost the same as one launch. From 4,096 tokens of depth the attention
 layer therefore runs one core over both halves.
 
+Gated DeltaNet prefill then moved to the chunked (WY) form of the delta rule
+for calls of at least 64 rows ([docs/gpu.md](docs/gpu.md), "Gated DeltaNet
+scan"). It changes arithmetic, so its gates are an f64 reference at the kernel
+and at the logits, plus bitwise checks of what must not move.
+`qwen-gdn-test` drives the engine's `gdn_recurrent` against an f64 host scan.
+The host repeats the engine's bf16 q/k normalization bit for bit, and the
+gates are exact f64 math. It also checks reruns, and one call against the same
+rows in two calls:
+
+| gate | sequential scan (`ORACLE_GPU_GDN_CHUNK=0`) | chunked |
+|---|---:|---:|
+| state vs f64, rel. RMS: 27B/card T=1024 / T=300 (tail) / 9B T=512 | 1.49e-6 / 1.96e-6 / 2.44e-6 | 4.53e-6 / 4.12e-6 / 4.92e-6 |
+| bf16 output vs f64, rel. RMS (rounding) | 2.86e-3 | 2.86e-3 |
+| rerun; same rows as 512 + 512, 128 + 172, 256 + 256 calls | bitwise | bitwise |
+| 0.8B all-position logits vs the f64 oracle, two cards, 384 tokens: mean abs, argmax | 0.024267, 378/384 | 0.024258, 378/384 |
+| same, one card | 0.023821, 377/384 | 0.024276, 377/384 |
+| same, two cards, 300 tokens (tail rows) | 0.024074, 294/300 | 0.023962, 297/300 |
+
+The chunked max |d| on 0.8B is 0.457 against 0.345. The worst positions are
+the same handful of sensitive ones in every variant, and per position the
+chunked path is worse by > 0.05 at 17 positions and better at 15, with no
+pattern by offset within a chunk: rounding noise, not drift.
+
+End to end on 27B (two cards):
+
+| gate | result |
+|---|---|
+| `tools/spec_exact.sh`, 4 prompts × k = 4, 8 | 144/144 bitwise |
+| pp2048 × 50 | 2,739 tok/s, no hang, no xe/GuC reset |
+| sealed 98,304, 98,003-token ingest + 4 needles, same session, sequential → chunked | 49.2 → 47.5 s, 4/4 both |
+| pp512 / pp1024 / pp2048, same session, sequential → chunked | 1,853 / 2,450 / 2,603 → 1,905 / 2,558 / 2,732 tok/s |
+| prep race fix (work-group barrier) | bitwise identical: 27B logits after 2,050 tokens, 0.8B all positions |
+| sealed 188,416 text-only, 187,803-token ingest + 4 needles | 112.2 s, 4/4, decode 16.05 tok/s at 188K, 0.54 GiB free after prewarm |
+| `tools/spec_exact.sh` on a 91,557-token prompt, k = 4 / 6 / 8 | 96/96 bitwise, 47.89 / 56.47 / 56.05 tok/s |
+| same on a 147,360-token prompt at the sealed 155,648 MTP plan | 96/96 bitwise, 51.33 / 56.59 / 47.90 tok/s (plain 16.01), 0.61 GiB free after prewarm |
+| live API, 0.8B on two cards, plain and `--mtp`; `tests/serve_tests.py` | 65/65 and 65/65; 141/141 |
+
 The BF16 context plans are validated at the planned sizes, sealed, on
 Qwen3.8-27B at two cards:
 
@@ -149,6 +186,7 @@ Qwen3.8-27B at two cards:
 |---|---|---:|---|
 | 188,416 text-only (`--no-vision`) | real 187,803-token ingest + 4 needles | 0.57 / 0.57 GiB | 137.3 s ingest, 4/4, decode 14.40 tok/s at 188K |
 | 188,416 text-only, microbatched prefill + XMX decode | same | 0.59 / 0.59 GiB | 116.8 s ingest, 4/4, decode 15.96 tok/s at 188K |
+| 188,416 text-only, + chunked Gated DeltaNet prefill | same | 0.54 / 0.54 GiB | 112.2 s ingest, 4/4, decode 16.05 tok/s at 188K |
 | 147,456 with vision | real 146,853-token ingest + 4 needles | 0.60 / 1.83 GiB | 99.8 s ingest, 4/4, decode 15.03 tok/s at 147K |
 | 155,648 MTP (no vision tower) | `tools/spec_exact.sh` on a 147,360-token prompt | 0.68 / 0.68 GiB | rows / rollback / abandon ok, 96/96 bitwise, 25.64 vs 14.65 tok/s |
 | 155,648 MTP, batched verify attention | same, k = 4 / 6 / 8 | 0.62 / 0.62 GiB | rows / rollback / abandon ok, 96/96 bitwise at each k, 30.79 / 33.54 / 29.12 vs 14.66 tok/s |

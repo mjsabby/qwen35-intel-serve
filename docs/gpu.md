@@ -229,14 +229,54 @@ depend only on the token and value head, so `gdn_prep_qk` computes them once
 per (token, head) instead of in every lane of every column of the scan: same
 expressions, bitwise identical output, +6.6% on 27B pp2048.
 
+**Chunked prefill.** Inside tier 2, calls of at least 64 rows
+(`ORACLE_GPU_GDN_CHUNK_MIN`) run their whole 32-row chunks in the chunked
+(WY / UT-transform) form of the delta rule instead of token by token. Per
+value head and chunk, the chunk's tokens become small matrix products for the
+DPAS engines: the in-chunk triangular system, the pseudo-values, and the
+masked q·k products. Only the chunk-to-chunk state update stays sequential.
+There are three kernels: `gdn_chunk_prep` (parallel over head × chunk),
+`gdn_chunk_state` (sequential over chunks, parallel over head × 32 state
+columns) and `gdn_chunk_out` (parallel). q, k and v enter the products as
+their exact bf16 values. Every derived operand travels as a bf16 hi + lo pair
+through three DPAS passes, which keeps the arithmetic at f32 class:
+
+| | state vs f64 (rel. RMS) | bf16 output vs f64 |
+|---|---:|---:|
+| sequential (f32) | 1.5–2.4e-6 | 2.86e-3 |
+| chunked | 4.1–4.9e-6 | 2.86e-3 |
+
+These come from `qwen-gdn-test` on 27B, 9B and 0.8B head shapes. The output
+error is the bf16 rounding in both cases. A single bf16 pass would drift the
+state by about 3e-3, and decode would inherit that.
+
+The state stays in tier 2's column-major layout. The `T mod 32` tail rows,
+decode and verify blocks continue from it on the sequential scan, so MTP
+verify rows stay bitwise equal to `T = 1` decode. Inside a real 27B prefill, a
+1024-row layer call costs 0.97 ms chunked against 1.58 ms sequential:
+
+| model | pp2048 change |
+|---|---:|
+| 27B, two cards | +5% (2,603 → 2,732 tok/s) |
+| 9B, one card | +5.7% |
+| 0.8B, one card | +8% |
+| 9B, two cards | neutral (−0.4%) |
+
+The scratch is about 54 MiB per card on 27B (pieces of at most 512 rows).
+The planner counts it without moving any plan. `ORACLE_GPU_GDN_CHUNK=0` is
+the control.
+
 Every reduction order in every tier is fixed by the head geometry and the tier
-parameters, never by the token count, so **each scan kernel is
+parameters, never by the token count, so **each sequential scan kernel is
 chunk-invariant**: `T` tokens in one call equals one token `T` times, bitwise.
-That is a per-kernel property, not a whole-model one — the matmul tiers *do*
+The chunked path keeps that only for splits at multiples of 32 rows (a split
+changes where the f32 state is parked between chunks, not how a chunk is
+computed); `ORACLE_GPU_GDN_CHUNK=0` restores full invariance. It is a
+per-kernel property, not a whole-model one — the matmul tiers *do*
 dispatch on `T`, which is why the engine routes a prompt's final token through
-the `T == 1` decode kernel. Running with `--no-flash-prefill` removes that
-dispatch and makes the whole forward chunk-invariant, which is how the scan's
-own invariance is checked.
+the `T == 1` decode kernel. Running with `--no-flash-prefill` and
+`ORACLE_GPU_GDN_CHUNK=0` removes that dispatch and makes the whole forward
+chunk-invariant, which is how the scan's own invariance is checked.
 
 Tiers 1 (at `LPD > 1`) and 2 sum each `j` range as interleaved partials joined
 by a fixed tree, so they are deterministic but not bit-identical to tier 0;
@@ -338,6 +378,8 @@ vision patches and can be changed with `ORACLE_MAX_VISION_PATCHES`.
 | `ORACLE_GPU_MICROBATCH=0` | diagnostic: two-card prefill chunks run whole instead of as two overlapped row microbatches |
 | `ORACLE_GPU_MICROBATCH_MIN=N` | smallest two-card prefill chunk, in rows, that is split into microbatches (default 256) |
 | `ORACLE_GPU_MICROBATCH_ATTN_DEPTH=N` | cache depth from which a microbatched chunk runs one attention core over both halves (default 4096) |
+| `ORACLE_GPU_GDN_CHUNK=0` | diagnostic: Gated DeltaNet prefill on the sequential column scan instead of the chunked (WY) path |
+| `ORACLE_GPU_GDN_CHUNK_MIN=N` | smallest Gated DeltaNet call, in rows, that runs chunked (default 64) |
 | `ORACLE_GPU_MMVQ=0|1` | diagnostic Q8 decode variant pin |
 
 The additional `ORACLE_GPU_*` variables in the backend are forensic tuning
