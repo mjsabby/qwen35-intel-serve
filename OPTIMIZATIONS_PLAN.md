@@ -381,6 +381,23 @@
     - **Plain decode at depth** (sealed 188,416, same session, ESIMD → XMX): 8K 18.77 → **19.20**, 64K 17.37 → **17.62**, 98K 16.30 → **17.38**, 131K 15.62 → **16.92**, 188K 14.43 → **16.01 tok/s** (+11%).
     - **Memory.** Only partials are reserved (no per-row probabilities), so free VRAM is +0.04 GiB per card at 98K MTP. The planner's MTP term shrinks accordingly; the 27B MTP plan stays 155,648.
 
+- [x] **7.1c Q8 speculative verify: weight-stationary MMVQ rows on hardware DP4A** *(added 2026-12-08 from [docs/comparison-2026-12-08.md](docs/comparison-2026-12-08.md))*
+  - **Why.** The four-engine comparison found Q8 + MTP 2× behind llama.cpp (36.2 vs 73.2 tok/s on a code prompt): our Q8 MTP barely beat plain Q8 decode, and got slower with k.
+    - Q8 runs MMVQ by default, so a 2–7-row verify block took the per-(row, output) GEMV, reading the weights once per row.
+    - 8–16 rows dequantized whole weight matrices to BF16 scratch, which was both slow and not bitwise.
+  - **Change.**
+    - `q8_gemv_rows`: one subgroup per output streams the weight row once and applies each int8 32-block to all 2–16 rows. Per row it keeps the T = 1 kernel's lane block order, exact integer dot, f32 FMA chain and subgroup sum, so every row is bitwise the T = 1 result.
+    - `dot4_i8` spells every int8 dot as `vec<int>.as<vec<int8,4>>().convert<int>()`, the form IGC lowers to hardware DP4A; it is used by the T = 1 GEMV, the verify kernel and the MoE expert GEMV. A probe measured 4,766 G dots/s, against 892 for the old shift-and-mask spelling and 1,056 for `dot_acc`. Integer, so bitwise-neutral.
+    - Prewarm reserves Q8 activation quantization for 16 rows.
+  - **Result:** ✅ **Q8 MTP (code prompt, 192 tokens, `tools/compare4.py ours --q8`) k = 2 / 3 / 4 / 6: 36.1 / 34.4 / 33.6 / 29.1 → 65.6 / 74.1 / 81.5 / 82.3 tok/s: k = 3–6 run at 1.01–1.12× llama.cpp's 73.2, and k = 2 at 0.90×. Acceptance identical, and plain pp / decode / VRAM unchanged.**
+    - **Microbenchmark** (27B per card), cost of 5 / 9 verify rows relative to T = 1: gate|up 1.48× / 2.31× → **0.97× / 1.15×**; down 1.85× / 2.92× → **1.15× / 1.44×**.
+    - **Gates:**
+      - `spec_exact --q8` bitwise on 27B (k = 2 / 4 / 6 / 8, every prompt and path), 9B and 0.8B.
+      - All 48 acceptance / exact fingerprints are identical across the DP4A respelling.
+      - Live API Q8, plain and MTP, 65/65 each.
+    - **`spec_exact --q8` 27B, k = 6:** code 97.4, code edit 100.5, reasoning 79.1, prose 51.0 tok/s, against 30.8 plain.
+    - **Not exercised:** a real MoE checkpoint. The cached 35B-A3B is the unsupported `qwen4_moe`, so the MoE expert GEMV's respelling is covered only by exactness of integer arithmetic.
+
 - [ ] **7.2 Frequency-ranked, context-augmented shortlist draft LM head (`~32K` rows)**
   - **Target:** `src/gpu/gpu_model.cpp`, `serve/spec.py`
   - **Change:** Build a frequency-ranked top-32K vocabulary subset (augmented with prompt tokens) for the MTP draft step only (`+168 MiB/card`, verify still uses full 248K head so output remains **100% lossless**). *(Do NOT use raw ID prefix `<65536` — already measured at −14% acceptance.)*

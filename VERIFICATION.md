@@ -179,6 +179,20 @@ End to end on 27B (two cards):
 | same on a 147,360-token prompt at the sealed 155,648 MTP plan | 96/96 bitwise, 51.33 / 56.59 / 47.90 tok/s (plain 16.01), 0.61 GiB free after prewarm |
 | live API, 0.8B on two cards, plain and `--mtp`; `tests/serve_tests.py` | 65/65 and 65/65; 141/141 |
 
+Q8 speculative verify then moved to a weight-stationary MMVQ kernel whose
+int8 dots compile to hardware DP4A ([docs/gpu.md](docs/gpu.md), "Q8_0"). Each
+verify row repeats the T = 1 MMVQ kernel's arithmetic, so the gate is bitwise
+identity with plain decoding:
+
+| gate | result |
+|---|---|
+| `tools/spec_exact.sh --q8`, 27B, 4 prompts × k = 2 / 4 / 6 / 8 | 144/144 bitwise on every path; rows / rollback / abandon ok. At k = 8 the block is 9 rows, which used to take the non-bitwise whole-weight dequant |
+| same on 9B and on 0.8B (hidden 1024), k = 2 / 4 / 8 | PASS |
+| DP4A spelling (`dot4_i8`) vs the previous shift-and-mask T = 1 kernel | all 48 (prompt, k, path) acceptance rates and exact counts identical across the two builds |
+| live API, 0.8B Q8 on two cards, plain and `--mtp` | 65/65 and 65/65 |
+| `tools/compare4.py ours --q8` (code prompt, 192 tokens), before → after, k = 2 / 3 / 4 / 6 | 36.1 / 34.4 / 33.6 / 29.1 → 65.6 / 74.1 / 81.5 / 82.3 tok/s; acceptance identical; plain pp and decode unchanged |
+| 9B Q8, two cards, code / code edit, k = 4 | 187 / 211 tok/s against 87 plain |
+
 The BF16 context plans are validated at the planned sizes, sealed, on
 Qwen3.8-27B at two cards:
 

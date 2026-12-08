@@ -67,6 +67,13 @@ MTP, code prompt (llama.cpp: `-sm tensor -fit off -fa on --spec-type draft-mtp
   sequential.
 - irun's Qwen prefill still loops decode kernels per token.
 
+**Update (same day).** The Q8 MTP gap is closed (OPTIMIZATIONS_PLAN 7.1c).
+Verify blocks now run a weight-stationary MMVQ kernel, bitwise the T=1 kernel
+per row, and every int8 dot compiles to hardware DP4A. `tools/compare4.py ours
+--q8` on the same code prompt measures 65.6 / 74.1 / 81.5 / 82.3 tok/s at
+k = 2 / 3 / 4 / 6, against 73.2 for llama.cpp. Acceptance is unchanged, and so
+are plain Q8 prefill and decode.
+
 ## Not measured
 
 - IAIS (`/home/muks/intel-arc-inference-server`, 1.5.4) was not run: it serves
