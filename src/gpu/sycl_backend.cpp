@@ -134,6 +134,17 @@ template <typename T> inline T sg_sum(sycl::sub_group sg, T v)
     return sycl::group_broadcast(sg, v, 0);
 }
 
+// c + the dot product of a's and b's four signed bytes. Integer, so exact in
+// any form; this is the form IGC lowers to the hardware DP4A instruction (the
+// shift/mask and sycl::ext::oneapi::dot_acc spellings are emulated, 4.5x
+// slower on B70).
+inline int32_t dot4_i8(int32_t a, int32_t b, int32_t c)
+{
+    const auto va = sycl::vec<int32_t, 1>(a).template as<sycl::vec<int8_t, 4>>().template convert<int32_t>();
+    const auto vb = sycl::vec<int32_t, 1>(b).template as<sycl::vec<int8_t, 4>>().template convert<int32_t>();
+    return c + va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2] + va[3] * vb[3];
+}
+
 // argmax_rows_f32 key: the value's order-preserving bits above the
 // complemented index, so the unsigned maximum is the largest value at its
 // LOWEST index. Max is order-independent, so any reduction tree gives the
@@ -8318,10 +8329,7 @@ kernel void flash_partial(
                         for (int i = 0; i < 8; ++i)
                         {
                             const int32_t a = wv[i], c = xv[i];
-                            sumi += static_cast<int8_t>(a & 0xFF) * static_cast<int8_t>(c & 0xFF);
-                            sumi += static_cast<int8_t>((a >> 8) & 0xFF) * static_cast<int8_t>((c >> 8) & 0xFF);
-                            sumi += static_cast<int8_t>((a >> 16) & 0xFF) * static_cast<int8_t>((c >> 16) & 0xFF);
-                            sumi += static_cast<int8_t>((a >> 24) & 0xFF) * static_cast<int8_t>((c >> 24) & 0xFF);
+                            sumi = dot4_i8(a, c, sumi);
                         }
                         acc = sycl::fma(static_cast<float>(wd[b]) * static_cast<float>(xd[b]), static_cast<float>(sumi),
                                         acc);
@@ -8549,15 +8557,112 @@ kernel void flash_partial(
         });
     }
 
+    // Weight-stationary MMVQ for a small batch (spec verify, 2-16 rows): one
+    // subgroup per output streams the weight row ONCE and applies each 32-block
+    // to every row's int8-quantized activations. Per row, the lane's block
+    // order, the block dot (exact integer) and the fma chain are the T==1
+    // MMVQ kernel's, and the subgroup sum is the same tree, so every row is
+    // bitwise the T==1 result -- the weight is just read once per block
+    // instead of once per row.
+    void q8_gemv_rows(int dev, const Buf &x, const QW &w, int64_t T, int64_t D, const Buf &y, int64_t O, bool y_f32)
+    {
+        constexpr int kTmax = 16;
+        if (T < 1 || T > kTmax)
+        {
+            throw std::runtime_error("q8_gemv_rows: 1-16 rows");
+        }
+        quant_x_q8(dev, x, T, D);
+        const int8_t *QS = static_cast<const int8_t *>(w.qs.p);
+        const sycl::half *DS = static_cast<const sycl::half *>(w.d.p);
+        const int8_t *XQ = static_cast<const int8_t *>(q8_xq_[static_cast<size_t>(dev)].p);
+        const sycl::half *XD = static_cast<const sycl::half *>(q8_xd_[static_cast<size_t>(dev)].p);
+        bf16 *Yb = y_f32 ? nullptr : as_bf16m(y);
+        float *Yf = y_f32 ? as_f32m(y) : nullptr;
+        const int64_t nb32 = D / 32;
+        const int64_t per_wg = kWG / kSG;
+        const int64_t wgs = (O + per_wg - 1) / per_wg;
+        const int Ti = static_cast<int>(T);
+        qs_[dev].parallel_for(
+            sycl::nd_range<1>(wgs * kWG, kWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSG)]] {
+                auto sg = it.get_sub_group();
+                const int64_t o = it.get_group(0) * per_wg + sg.get_group_id()[0];
+                if (o >= O)
+                {
+                    return;
+                }
+                const int32_t *wr = reinterpret_cast<const int32_t *>(QS + o * D);
+                const sycl::half *wd = DS + o * nb32;
+                // A lane's 32-byte block in one vector load (the subgroup then
+                // reads 1 KB contiguously), the weight's once for all rows.
+                using v8i = sycl::vec<int32_t, 8>;
+                float acc[kTmax];
+#pragma unroll
+                for (int t = 0; t < kTmax; ++t)
+                {
+                    acc[t] = 0.0f;
+                }
+                for (int64_t b = sg.get_local_id()[0]; b < nb32; b += kSG)
+                {
+                    const v8i wv = *reinterpret_cast<const v8i *>(wr + b * 8);
+                    const float wdb = static_cast<float>(wd[b]);
+#pragma unroll
+                    for (int t = 0; t < kTmax; ++t)
+                    {
+                        if (t < Ti)
+                        {
+                            const v8i xv = *reinterpret_cast<const v8i *>(XQ + t * D + b * 32);
+                            int32_t sumi = 0;
+#pragma unroll
+                            for (int i = 0; i < 8; ++i)
+                            {
+                                sumi = dot4_i8(wv[i], xv[i], sumi);
+                            }
+                            acc[t] = sycl::fma(wdb * static_cast<float>(XD[t * nb32 + b]), static_cast<float>(sumi),
+                                               acc[t]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < kTmax; ++t)
+                {
+                    if (t < Ti)
+                    {
+                        const float r = sg_sum(sg, acc[t]);
+                        if (sg.get_local_id()[0] == 0)
+                        {
+                            if (Yf)
+                            {
+                                Yf[t * O + o] = r;
+                            }
+                            else
+                            {
+                                Yb[t * O + o] = bf16(r);
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
     void matmul_q8(int dev, const Buf &x, const QW &w, const Buf &y, int64_t T, int64_t D, int64_t O,
                    bool y_f32) override
     {
-        // A small batch (2-16 tokens, e.g. a spec verify) reads the weight ONCE
-        // via the tiled kernel — bit-identical to the per-token GEMV (unless MMVQ,
-        // whose per-block x-quant makes the per-token path simpler). Above 16, the
-        // dequant-to-scratch path (below) amortizes over a real prefill chunk. Was
-        // paying Tx the weight bandwidth on the T==1 GEMV per token, and the
-        // scratch path is catastrophic for a tiny batch (materializes all weights).
+        // MMVQ (the Q8 default): a small batch (2-16 rows, a spec verify or an
+        // MTP commit) runs the weight-stationary kernel, bitwise the T==1 MMVQ
+        // per row. It used to take the per-(row, output) GEMV below 8 rows --
+        // the weight read once per row, so Q8 MTP barely beat plain decode --
+        // and the whole-weight dequant at 8+.
+        if (T >= 2 && T <= 16 && mmvq_)
+        {
+            q8_gemv_rows(dev, x, w, T, D, y, O, y_f32);
+            return;
+        }
+        // Without MMVQ, a small batch (2-16 tokens) reads the weight ONCE via the
+        // tiled kernel — bit-identical to the variant-A per-token GEMV. Above 16,
+        // the dequant-to-scratch path (below) amortizes over a real prefill
+        // chunk. Was paying Tx the weight bandwidth on the T==1 GEMV per token,
+        // and the scratch path is catastrophic for a tiny batch (materializes
+        // all weights).
         if (T >= 2 && T <= 16 && !mmvq_)
         {
             // TRUE int8/XMX (matmul_q8_xmx): int8-quant the activations and run each
@@ -8659,10 +8764,7 @@ kernel void flash_partial(
                         for (int i = 0; i < 8; ++i)
                         {
                             const int32_t a = wv[i], c = xv[i];
-                            sumi += static_cast<int8_t>(a & 0xFF) * static_cast<int8_t>(c & 0xFF);
-                            sumi += static_cast<int8_t>((a >> 8) & 0xFF) * static_cast<int8_t>((c >> 8) & 0xFF);
-                            sumi += static_cast<int8_t>((a >> 16) & 0xFF) * static_cast<int8_t>((c >> 16) & 0xFF);
-                            sumi += static_cast<int8_t>((a >> 24) & 0xFF) * static_cast<int8_t>((c >> 24) & 0xFF);
+                            sumi = dot4_i8(a, c, sumi);
                         }
                         acc = sycl::fma(static_cast<float>(wd[b]) * static_cast<float>(xd[b]), static_cast<float>(sumi),
                                         acc);
