@@ -1346,6 +1346,10 @@ class SyclBackend final : public Backend
         {
             q.wait();
         }
+        for (auto &q : cq_)
+        {
+            q.wait();
+        }
     }
 
     // ---- kernels ----
@@ -5394,6 +5398,48 @@ kernel void flash_partial(
         });
     }
 
+    // ORACLE_GPU_ALLREDUCE, read once; the modes are described in
+    // allreduce_round_pair.
+    enum class AllreduceMode
+    {
+        Full,
+        Scatter,
+        Bf16
+    };
+    static AllreduceMode allreduce_mode()
+    {
+        static const AllreduceMode mode = [] {
+            const char *e = std::getenv("ORACLE_GPU_ALLREDUCE");
+            if (e == nullptr || *e == '\0')
+            {
+                return AllreduceMode::Full;
+            }
+            const std::string s(e);
+            if (s == "full")
+            {
+                return AllreduceMode::Full;
+            }
+            if (s == "scatter")
+            {
+                std::fprintf(stderr, "[gpu] ORACLE_GPU_ALLREDUCE=scatter is experimental (one "
+                                     "unexplained 27B GT reset)\n");
+                return AllreduceMode::Scatter;
+            }
+            if (s == "bf16")
+            {
+                return AllreduceMode::Bf16;
+            }
+            std::fprintf(stderr, "[gpu] ORACLE_GPU_ALLREDUCE=%s unknown (full|scatter|bf16); using full\n", e);
+            return AllreduceMode::Full;
+        }();
+        return mode;
+    }
+
+    bool allreduce_split() const override
+    {
+        return gpus() == 2 && allreduce_mode() == AllreduceMode::Full;
+    }
+
     void allreduce_round_pair(const Buf &src0, const Buf &src1, const Buf &dst0, const Buf &dst1,
                               int64_t n) override
     {
@@ -5447,43 +5493,14 @@ kernel void flash_partial(
         // goes to a send region of comm_, and the gather reads only that.
         // =full pins the default; =bf16 selects the bf16-partial exchange (not
         // bitwise; opt-in).
-        enum class Mode
-        {
-            Full,
-            Scatter,
-            Bf16
-        };
-        static const Mode mode = [] {
-            const char *e = std::getenv("ORACLE_GPU_ALLREDUCE");
-            if (e == nullptr || *e == '\0')
-            {
-                return Mode::Full;
-            }
-            const std::string s(e);
-            if (s == "full")
-            {
-                return Mode::Full;
-            }
-            if (s == "scatter")
-            {
-                std::fprintf(stderr, "[gpu] ORACLE_GPU_ALLREDUCE=scatter is experimental (one "
-                                     "unexplained 27B GT reset)\n");
-                return Mode::Scatter;
-            }
-            if (s == "bf16")
-            {
-                return Mode::Bf16;
-            }
-            std::fprintf(stderr, "[gpu] ORACLE_GPU_ALLREDUCE=%s unknown (full|scatter|bf16); using full\n", e);
-            return Mode::Full;
-        }();
-        if (mode == Mode::Bf16)
+        const AllreduceMode mode = allreduce_mode();
+        if (mode == AllreduceMode::Bf16)
         {
             allreduce_round_pair_bf16(src0, src1, dst0, dst1, n);
             return;
         }
         constexpr int64_t kScatterMin = int64_t{1} << 18; // f32 elements (1 MiB)
-        const bool full_width = mode == Mode::Full || n < kScatterMin;
+        const bool full_width = mode == AllreduceMode::Full || n < kScatterMin;
         const int64_t split = n / 2;
         const int64_t lo0 = 0;
         const int64_t hi0 = full_width ? n : split;
@@ -5565,6 +5582,80 @@ kernel void flash_partial(
         });
         qs_[0].ext_oneapi_submit_barrier({g1}); // q0 must not rewrite R0 early
         qs_[1].ext_oneapi_submit_barrier({g0});
+    }
+
+    // Split full-width exchange (see Backend::allreduce_round_begin). The
+    // pulls go on per-card copy queues, so the compute queues are free to run
+    // the other microbatch while the link transfers. Ordering, all on events:
+    // each pull waits for BOTH compute queues to reach begin (the peer's
+    // partial is written; this card's staging range, read by the previous
+    // end's add, is free), and end makes BOTH compute queues wait for BOTH
+    // pulls (this card's staging is filled; the peer has finished reading this
+    // card's partial, which the next phase rewrites).
+    void allreduce_round_begin(int slot, const Buf &src0, const Buf &src1, int64_t off, int64_t n) override
+    {
+        if (!allreduce_split() || slot < 0 || slot > 1)
+        {
+            throw std::runtime_error("allreduce_round_begin: needs two GPUs, the full exchange, slot 0 or 1");
+        }
+        if (n < 1)
+        {
+            return;
+        }
+        // The staging must already cover the range: growing it here would
+        // free it under the other slot's pull, which is still in flight.
+        const int64_t bytes = (off + n) * static_cast<int64_t>(sizeof(float));
+        if (comm_.size() < 2 || comm_[0].bytes < bytes || comm_[1].bytes < bytes)
+        {
+            throw std::runtime_error("allreduce_round_begin: staging not reserved (run allreduce_round_pair over "
+                                     "the whole chunk first)");
+        }
+        if (cq_.empty())
+        {
+            for (const sycl::device &d : devs_)
+            {
+                cq_.emplace_back(ctx_, d, sycl::property::queue::in_order());
+            }
+        }
+        const float *S0 = as_f32(src0) + off;
+        const float *S1 = as_f32(src1) + off;
+        float *C0 = static_cast<float *>(comm_[0].p) + off;
+        float *C1 = static_cast<float *>(comm_[1].p) + off;
+        const sycl::event e0 = qs_[0].ext_oneapi_submit_barrier();
+        const sycl::event e1 = qs_[1].ext_oneapi_submit_barrier();
+        pulls_[slot][0] = cq_[0].submit([&](sycl::handler &h) {
+            h.depends_on({e0, e1});
+            h.memcpy(C0, S1, static_cast<size_t>(n) * sizeof(float));
+        });
+        pulls_[slot][1] = cq_[1].submit([&](sycl::handler &h) {
+            h.depends_on({e0, e1});
+            h.memcpy(C1, S0, static_cast<size_t>(n) * sizeof(float));
+        });
+    }
+
+    void allreduce_round_end(int slot, const Buf &src0, const Buf &src1, const Buf &dst0, const Buf &dst1,
+                             int64_t off, int64_t n) override
+    {
+        if (gpus() != 2 || slot < 0 || slot > 1)
+        {
+            throw std::runtime_error("allreduce_round_end: two GPUs, slot 0 or 1");
+        }
+        if (n < 1)
+        {
+            return;
+        }
+        const std::vector<sycl::event> pulls{pulls_[slot][0], pulls_[slot][1]};
+        qs_[0].ext_oneapi_submit_barrier(pulls);
+        qs_[1].ext_oneapi_submit_barrier(pulls);
+        const float *S0 = as_f32(src0) + off;
+        const float *S1 = as_f32(src1) + off;
+        const float *C0 = static_cast<const float *>(comm_[0].p) + off;
+        const float *C1 = static_cast<const float *>(comm_[1].p) + off;
+        bf16 *D0 = as_bf16m(dst0) + off;
+        bf16 *D1 = as_bf16m(dst1) + off;
+        // allreduce_round_pair's operand order: dev0 local + peer, dev1 peer + local.
+        qs_[0].parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { D0[i[0]] = bf16(S0[i[0]] + C0[i[0]]); });
+        qs_[1].parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { D1[i[0]] = bf16(C1[i[0]] + S1[i[0]]); });
     }
 
     void round_to_bf16(int dev, const Buf &f32_in, const Buf &bf16_out, int64_t n) override
@@ -9434,6 +9525,8 @@ kernel void flash_partial(
     std::vector<sycl::device> devs_;
     sycl::context ctx_;
     std::vector<sycl::queue> qs_;
+    std::vector<sycl::queue> cq_;        // per-card copy queues (allreduce_round_begin)
+    sycl::event pulls_[2][2];            // [slot][card] pulls in flight
     std::vector<Buf> ids_;
     std::vector<Buf> comm_;
     std::vector<Buf> comm_tx_; // bf16-partial all-reduce: each card's send half
@@ -9512,7 +9605,9 @@ kernel void flash_partial(
     // variant if a libm update ever changes the host's (expf-sweep gate detects).
     bool expf_nofma_ = false;
 
-    // Grow-only per-device scratch (mirrors ensure_scores).
+    // Grow-only per-device scratch (mirrors ensure_scores). Growth drains the
+    // card's queue first: kernels already enqueued may still reference the
+    // old buffer (e.g. a prefill microbatch's GDN stage before a wider one).
     void ensure_bytes(int dev, Buf &s, int64_t bytes)
     {
         if (s && s.bytes >= bytes)
@@ -9521,6 +9616,7 @@ kernel void flash_partial(
         }
         if (s)
         {
+            qs_[static_cast<size_t>(dev)].wait();
             release(s);
         }
         s = alloc(dev, bytes);

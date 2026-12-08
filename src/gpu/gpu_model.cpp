@@ -1555,19 +1555,6 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
     verify_rows_ = capture ? T : 0;
 
     const int64_t H = cfg_.hidden_size;
-    const int64_t D = cfg_.head_dim;
-    const int64_t Nl = cfg_.num_heads / g_;
-    const int64_t Kl = cfg_.num_kv_heads / g_;
-    const int64_t NlD = Nl * D;
-    const int64_t KlD = Kl * D;
-    const int64_t Il = cfg_.intermediate_size / g_;
-    const int64_t nkl = cfg_.linear_num_key_heads / g_;
-    const int64_t nvl = cfg_.linear_num_value_heads / g_;
-    const int64_t dk = cfg_.linear_key_head_dim;
-    const int64_t dv = cfg_.linear_value_head_dim;
-    const int64_t Kdl = nkl * dk;
-    const int64_t Vdl = nvl * dv;
-    const int64_t Cl = 2 * Kdl + Vdl;
     const int64_t Vs = cfg_.vocab_size / g_;
     std::vector<const Buf *> chunk_rope(static_cast<size_t>(g_));
     std::vector<int64_t> rope_pos0(static_cast<size_t>(g_));
@@ -1611,191 +1598,73 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
         }
     }
 
-    for (LayerBufs &l : layers_)
+    // Two-card prefill chunks run as two row microbatches through every
+    // layer: each half's cross-card reduction (a copy-engine pull of its f32
+    // partials) transfers while the other half computes, instead of stalling
+    // both cards. Prefill numerics move like any change of chunk size (oneDNN
+    // tiles half-height GEMMs differently; the SDPA core is row-invariant)
+    // and score alike against the f64 oracle; verify blocks never split, so
+    // MTP stays bitwise. ORACLE_GPU_MICROBATCH=0 is the A/B control.
+    if (microbatch(T, verify))
     {
-        for (int d = 0; d < g_; ++d)
+        // A takes the larger half, so B never needs scratch A did not grow.
+        const int64_t rows0[2] = {0, T - T / 2};
+        const int64_t rows[2] = {T - T / 2, T / 2};
+        // From this depth a full-attention layer runs one attention core over
+        // both halves: a half-height SDPA launch costs about a third more
+        // per row (1024-row chunk), which outgrows the exchange it would hide.
+        const bool whole_core = cache_len_ >= microbatch_attn_depth();
+        for (size_t li = 0; li < layers_.size(); ++li)
         {
-            Scratch &s = scratch_[static_cast<size_t>(d)];
-            be_.rmsnorm(d, s.h, l.input_norm[static_cast<size_t>(d)], s.xn,
-                        T, H, static_cast<float>(cfg_.rms_norm_eps));
-            if (!l.linear)
+            LayerBufs &l = layers_[li];
+            const bool staged = whole_core && !l.linear;
+            for (int mb = 0; mb < 2; ++mb)
             {
-                Buf q = s.q;
-                Buf gate = s.gate;
-                if (!probe().attn_mm)
+                if (li > 0)
                 {
-                    if (T == 1)
-                    {
-                        if (!q8_ &&
-                            (contiguous_decode_mm(H) ||
-                             dnnl_q_gate_decode_mm(H)))
-                        {
-                            mm(d, s.xn, l.q_gate[static_cast<size_t>(d)], 0,
-                               s.q_gate_decode, T, H, 2 * NlD);
-                            q = s.q_gate_decode;
-                            gate = view(s.q_gate_decode, NlD * kB16);
-                        }
-                        else
-                        {
-                            mm_split(d, s.xn, l.q_gate[static_cast<size_t>(d)],
-                                     s.q, NlD, s.gate, NlD, Buf{}, 0, T, H);
-                        }
-                    }
-                    else
-                    {
-                        mm(d, s.xn, l.q_gate[static_cast<size_t>(d)], 0,
-                           s.q, T, H, NlD);
-                        mm(d, s.xn, l.q_gate[static_cast<size_t>(d)], NlD,
-                           s.gate, T, H, NlD);
-                    }
-                    be_.rmsnorm(d, q, l.q_norm[static_cast<size_t>(d)], q,
-                                T * Nl, D,
-                                static_cast<float>(cfg_.rms_norm_eps));
-                    be_.rope_qwen(d, q, T, static_cast<int>(Nl),
-                                  static_cast<int>(D), cfg_.rotary_dim(),
-                                  *chunk_rope[static_cast<size_t>(d)],
-                                  rope_pos0[static_cast<size_t>(d)]);
-                    // The inherited fast attention kernels consume already-
-                    // scaled queries. Keep the scale after Q normalization and
-                    // RoPE so the only extra materialization is this bf16
-                    // boundary.
-                    be_.scale_bf16(
-                        d, q, q, T * NlD,
-                        1.0f / std::sqrt(static_cast<float>(D)));
-
-                    mm(d, s.xn, l.k[static_cast<size_t>(d)], 0, s.k,
-                       T, H, KlD);
-                    be_.rmsnorm(d, s.k, l.k_norm[static_cast<size_t>(d)], s.k,
-                                T * Kl, D,
-                                static_cast<float>(cfg_.rms_norm_eps));
-                    be_.rope_qwen(d, s.k, T, static_cast<int>(Kl),
-                                  static_cast<int>(D), cfg_.rotary_dim(),
-                                  *chunk_rope[static_cast<size_t>(d)],
-                                  rope_pos0[static_cast<size_t>(d)]);
-                    mm(d, s.xn, l.v[static_cast<size_t>(d)], 0, s.v,
-                       T, H, KlD);
-                    be_.copy_d2d(
-                        s.k,
-                        view(l.k_cache[static_cast<size_t>(d)],
-                             cache_len_ * KlD * kB16),
-                        T * KlD * kB16);
-                    be_.copy_d2d(
-                        s.v,
-                        view(l.v_cache[static_cast<size_t>(d)],
-                             cache_len_ * KlD * kB16),
-                        T * KlD * kB16);
+                    reduce_end(mb, rows0[mb], rows[mb]);
+                    add_residual(rows0[mb], rows[mb]);
                 }
-                if (!probe().attn_core)
+                mixer_rows(l, rows0[mb], rows[mb], false, false, chunk_rope,
+                           rope_pos0, staged ? kAttnPre : kMixAll);
+                if (!staged)
                 {
-                    if (verify)
-                    {
-                        attention_decode_rows(
-                            d, q, l.k_cache[static_cast<size_t>(d)],
-                            l.v_cache[static_cast<size_t>(d)], s.attn, T,
-                            cache_len_);
-                    }
-                    else
-                    {
-                        be_.attention(d, q, l.k_cache[static_cast<size_t>(d)],
-                                      l.v_cache[static_cast<size_t>(d)],
-                                      s.attn, T, cache_len_, cache_len_ + T,
-                                      static_cast<int>(Nl),
-                                      static_cast<int>(Kl),
-                                      static_cast<int>(D), 0, 0);
-                    }
-                }
-                if (!probe().attn_mm)
-                {
-                    be_.sigmoid_mul(d, s.attn, gate, T, NlD, false);
-                    mm(d, s.attn, l.o[static_cast<size_t>(d)], 0,
-                       s.red_f32, T, NlD, H, true);
+                    reduce_begin(mb, rows0[mb], rows[mb]);
                 }
             }
-            else
+            if (staged)
             {
-                // At T == 1 the fused [Cl + Vdl] output row IS gdn_raw
-                // followed by gdn_z, so the scan stages read views of it. At
-                // T > 1 the rows would interleave, so the two halves stay
-                // separate and the weight is used as two row-offset views.
-                // A verify block (always T > 1) keeps the scan inputs in the
-                // layer's capture buffers for rollback_verify.
-                const size_t di = static_cast<size_t>(d);
-                const Buf raw = capture ? l.gdn_verify_raw[di] : s.gdn_raw;
-                const Buf beta = capture ? l.gdn_verify_beta[di] : s.gdn_beta;
-                const Buf alpha = capture ? l.gdn_verify_a[di] : s.gdn_a;
-                const Buf raw_in = T == 1 ? s.gdn_qkvz : raw;
-                const Buf z_in =
-                    T == 1 ? view(s.gdn_qkvz, Cl * kB16) : s.gdn_z;
-                if (!probe().gdn_mm)
+                mixer_rows(l, 0, T, false, false, chunk_rope, rope_pos0,
+                           kAttnCore);
+                for (int mb = 0; mb < 2; ++mb)
                 {
-                    if (T == 1)
-                    {
-                        mm(d, s.xn,
-                           l.gdn_qkv[static_cast<size_t>(d)], 0,
-                           s.gdn_qkvz, T, H, Cl + Vdl);
-                    }
-                    else
-                    {
-                        mm(d, s.xn, l.gdn_qkv[static_cast<size_t>(d)], 0,
-                           raw, T, H, Cl);
-                        mm(d, s.xn, l.gdn_qkv[static_cast<size_t>(d)], Cl,
-                           s.gdn_z, T, H, Vdl);
-                    }
-                    if (T == 1)
-                    {
-                        if (!q8_ && dnnl_gdn_decode_mm(H))
-                        {
-                            mm(d, s.xn,
-                               l.gdn_ba[static_cast<size_t>(d)], 0,
-                               beta, T, H, nvl);
-                            mm(d, s.xn,
-                               l.gdn_ba[static_cast<size_t>(d)], nvl,
-                               alpha, T, H, nvl);
-                        }
-                        else
-                        {
-                            mm_split(
-                                d, s.xn,
-                                l.gdn_ba[static_cast<size_t>(d)],
-                                beta, nvl, alpha, nvl, Buf{}, 0,
-                                T, H);
-                        }
-                    }
-                    else
-                    {
-                        mm(d, s.xn, l.gdn_ba[static_cast<size_t>(d)], 0,
-                           beta, T, H, nvl);
-                        mm(d, s.xn, l.gdn_ba[static_cast<size_t>(d)], nvl,
-                           alpha, T, H, nvl);
-                    }
+                    mixer_rows(l, rows0[mb], rows[mb], false, false,
+                               chunk_rope, rope_pos0, kAttnPost);
+                    reduce_begin(mb, rows0[mb], rows[mb]);
                 }
-                if (!probe().gdn_conv)
-                {
-                    be_.gdn_conv_silu(
-                        d, raw_in, l.gdn_conv_w[static_cast<size_t>(d)],
-                        l.gdn_conv_state[static_cast<size_t>(d)], s.gdn_conv,
-                        T, Cl, cfg_.linear_conv_kernel_dim);
-                }
-                if (!probe().gdn_scan)
-                {
-                    be_.gdn_recurrent(
-                        d, s.gdn_conv, z_in, beta, alpha,
-                        l.gdn_A_log[static_cast<size_t>(d)],
-                        l.gdn_dt_bias[static_cast<size_t>(d)],
-                        l.gdn_norm[static_cast<size_t>(d)],
-                        l.gdn_state[static_cast<size_t>(d)], s.gdn_out,
-                        T, static_cast<int>(nkl), static_cast<int>(nvl),
-                        static_cast<int>(dk), static_cast<int>(dv),
-                        static_cast<float>(cfg_.rms_norm_eps));
-                }
-                if (!probe().gdn_mm)
-                {
-                    mm(d, s.gdn_out, l.gdn_out[static_cast<size_t>(d)], 0,
-                       s.red_f32, T, Vdl, H, true);
-                }
+            }
+            for (int mb = 0; mb < 2; ++mb)
+            {
+                reduce_end(mb, rows0[mb], rows[mb]);
+                add_residual(rows0[mb], rows[mb]);
+                post_norm_rows(l, rows0[mb], rows[mb]);
+                mlp_rows(l, rows0[mb], rows[mb]);
+                reduce_begin(mb, rows0[mb], rows[mb]);
             }
         }
+        for (int mb = 0; mb < 2; ++mb)
+        {
+            reduce_end(mb, rows0[mb], rows[mb]);
+            add_residual(rows0[mb], rows[mb]);
+        }
+        cache_len_ += T;
+        last_rows_ = T;
+        return;
+    }
 
+    for (LayerBufs &l : layers_)
+    {
+        mixer_rows(l, 0, T, verify, capture, chunk_rope, rope_pos0);
         reduce_round_to_tmp(T * H);
         for (int d = 0; d < g_; ++d)
         {
@@ -1821,44 +1690,7 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
         {
             continue;
         }
-        for (int d = 0; d < g_; ++d)
-        {
-            Scratch &s = scratch_[static_cast<size_t>(d)];
-            Buf ff_gate = s.ff_gate;
-            Buf ff_up = s.ff_up;
-            if (T == 1)
-            {
-                if (!q8_ && dnnl_mlp_decode_mm(H))
-                {
-                    mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], 0,
-                       s.ff_gate, T, H, Il);
-                    mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], Il,
-                       s.ff_up, T, H, Il);
-                }
-                else if (!q8_ && contiguous_decode_mm(H))
-                {
-                    mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], 0,
-                       s.ff_gate_up_decode, T, H, 2 * Il);
-                    ff_gate = s.ff_gate_up_decode;
-                    ff_up = view(s.ff_gate_up_decode, Il * kB16);
-                }
-                else
-                {
-                    mm_split(d, s.xn, l.gate_up[static_cast<size_t>(d)],
-                             s.ff_gate, Il, s.ff_up, Il, Buf{}, 0, T, H);
-                }
-            }
-            else
-            {
-                mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], 0,
-                   s.ff_gate, T, H, Il);
-                mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], Il,
-                   s.ff_up, T, H, Il);
-            }
-            be_.swiglu(d, ff_gate, ff_up, T * Il);
-            mm(d, ff_gate, l.down[static_cast<size_t>(d)], 0,
-               s.red_f32, T, Il, H, true);
-        }
+        mlp_rows(l, 0, T);
         reduce_round_to_tmp(T * H);
         for (int d = 0; d < g_; ++d)
         {
@@ -1868,6 +1700,389 @@ void GpuModel::forward_core(const int32_t *ids, int64_t T,
     }
     cache_len_ += T;
     last_rows_ = T;
+}
+
+
+// A layer's token mixer -- full attention or Gated DeltaNet -- for chunk rows
+// [r0, r0 + T) on every card, from the input norm through the out-projection's
+// f32 partials in red_f32. Rows are views into the chunk scratch, so a prefill
+// microbatch runs exactly the code a whole chunk runs. `stages` selects part
+// of a full-attention layer (projections through the cache write, the
+// attention core, the gate and out-projection), so a microbatched chunk can
+// run one core over both halves; a Gated DeltaNet layer always runs whole.
+void GpuModel::mixer_rows(LayerBufs &l, int64_t r0, int64_t T, bool verify,
+                          bool capture,
+                          const std::vector<const Buf *> &chunk_rope,
+                          const std::vector<int64_t> &rope_pos0, int stages)
+{
+    const int64_t H = cfg_.hidden_size;
+    const int64_t D = cfg_.head_dim;
+    const int64_t Nl = cfg_.num_heads / g_;
+    const int64_t Kl = cfg_.num_kv_heads / g_;
+    const int64_t NlD = Nl * D;
+    const int64_t KlD = Kl * D;
+    const int64_t nkl = cfg_.linear_num_key_heads / g_;
+    const int64_t nvl = cfg_.linear_num_value_heads / g_;
+    const int64_t dk = cfg_.linear_key_head_dim;
+    const int64_t dv = cfg_.linear_value_head_dim;
+    const int64_t Kdl = nkl * dk;
+    const int64_t Vdl = nvl * dv;
+    const int64_t Cl = 2 * Kdl + Vdl;
+    const int64_t cache0 = cache_len_ + r0;
+    for (int d = 0; d < g_; ++d)
+    {
+        const Scratch s = scratch_rows(d, r0);
+        if (l.linear || (stages & kAttnPre))
+        {
+            be_.rmsnorm(d, s.h, l.input_norm[static_cast<size_t>(d)], s.xn,
+                        T, H, static_cast<float>(cfg_.rms_norm_eps));
+        }
+        if (!l.linear)
+        {
+            // A decode row projects q|gate as one fused row, read through
+            // views of a buffer the row-offset scratch does not cover, so
+            // only an unstaged call may use it.
+            const bool fused_qg =
+                stages == kMixAll && T == 1 && !probe().attn_mm && !q8_ &&
+                (contiguous_decode_mm(H) || dnnl_q_gate_decode_mm(H));
+            const Buf q = fused_qg ? s.q_gate_decode : s.q;
+            const Buf gate =
+                fused_qg ? view(s.q_gate_decode, NlD * kB16) : s.gate;
+            if ((stages & kAttnPre) && !probe().attn_mm)
+            {
+                if (fused_qg)
+                {
+                    mm(d, s.xn, l.q_gate[static_cast<size_t>(d)], 0,
+                       s.q_gate_decode, T, H, 2 * NlD);
+                }
+                else if (T == 1)
+                {
+                    mm_split(d, s.xn, l.q_gate[static_cast<size_t>(d)],
+                             s.q, NlD, s.gate, NlD, Buf{}, 0, T, H);
+                }
+                else
+                {
+                    mm(d, s.xn, l.q_gate[static_cast<size_t>(d)], 0,
+                       s.q, T, H, NlD);
+                    mm(d, s.xn, l.q_gate[static_cast<size_t>(d)], NlD,
+                       s.gate, T, H, NlD);
+                }
+                be_.rmsnorm(d, q, l.q_norm[static_cast<size_t>(d)], q,
+                            T * Nl, D,
+                            static_cast<float>(cfg_.rms_norm_eps));
+                be_.rope_qwen(d, q, T, static_cast<int>(Nl),
+                              static_cast<int>(D), cfg_.rotary_dim(),
+                              *chunk_rope[static_cast<size_t>(d)],
+                              rope_pos0[static_cast<size_t>(d)] + r0);
+                // The inherited fast attention kernels consume already-
+                // scaled queries. Keep the scale after Q normalization and
+                // RoPE so the only extra materialization is this bf16
+                // boundary.
+                be_.scale_bf16(
+                    d, q, q, T * NlD,
+                    1.0f / std::sqrt(static_cast<float>(D)));
+
+                mm(d, s.xn, l.k[static_cast<size_t>(d)], 0, s.k,
+                   T, H, KlD);
+                be_.rmsnorm(d, s.k, l.k_norm[static_cast<size_t>(d)], s.k,
+                            T * Kl, D,
+                            static_cast<float>(cfg_.rms_norm_eps));
+                be_.rope_qwen(d, s.k, T, static_cast<int>(Kl),
+                              static_cast<int>(D), cfg_.rotary_dim(),
+                              *chunk_rope[static_cast<size_t>(d)],
+                              rope_pos0[static_cast<size_t>(d)] + r0);
+                mm(d, s.xn, l.v[static_cast<size_t>(d)], 0, s.v,
+                   T, H, KlD);
+                be_.copy_d2d(
+                    s.k,
+                    view(l.k_cache[static_cast<size_t>(d)],
+                         cache0 * KlD * kB16),
+                    T * KlD * kB16);
+                be_.copy_d2d(
+                    s.v,
+                    view(l.v_cache[static_cast<size_t>(d)],
+                         cache0 * KlD * kB16),
+                    T * KlD * kB16);
+            }
+            if ((stages & kAttnCore) && !probe().attn_core)
+            {
+                if (verify)
+                {
+                    attention_decode_rows(
+                        d, q, l.k_cache[static_cast<size_t>(d)],
+                        l.v_cache[static_cast<size_t>(d)], s.attn, T,
+                        cache0);
+                }
+                else
+                {
+                    be_.attention(d, q, l.k_cache[static_cast<size_t>(d)],
+                                  l.v_cache[static_cast<size_t>(d)],
+                                  s.attn, T, cache0, cache0 + T,
+                                  static_cast<int>(Nl),
+                                  static_cast<int>(Kl),
+                                  static_cast<int>(D), 0, 0);
+                }
+            }
+            if ((stages & kAttnPost) && !probe().attn_mm)
+            {
+                be_.sigmoid_mul(d, s.attn, gate, T, NlD, false);
+                mm(d, s.attn, l.o[static_cast<size_t>(d)], 0,
+                   s.red_f32, T, NlD, H, true);
+            }
+        }
+        else
+        {
+            // At T == 1 the fused [Cl + Vdl] output row IS gdn_raw
+            // followed by gdn_z, so the scan stages read views of it. At
+            // T > 1 the rows would interleave, so the two halves stay
+            // separate and the weight is used as two row-offset views.
+            // A verify block (always T > 1) keeps the scan inputs in the
+            // layer's capture buffers for rollback_verify.
+            const size_t di = static_cast<size_t>(d);
+            const Buf raw = capture ? l.gdn_verify_raw[di] : s.gdn_raw;
+            const Buf beta = capture ? l.gdn_verify_beta[di] : s.gdn_beta;
+            const Buf alpha = capture ? l.gdn_verify_a[di] : s.gdn_a;
+            const Buf raw_in = T == 1 ? s.gdn_qkvz : raw;
+            const Buf z_in =
+                T == 1 ? view(s.gdn_qkvz, Cl * kB16) : s.gdn_z;
+            if (!probe().gdn_mm)
+            {
+                if (T == 1)
+                {
+                    mm(d, s.xn,
+                       l.gdn_qkv[static_cast<size_t>(d)], 0,
+                       s.gdn_qkvz, T, H, Cl + Vdl);
+                }
+                else
+                {
+                    mm(d, s.xn, l.gdn_qkv[static_cast<size_t>(d)], 0,
+                       raw, T, H, Cl);
+                    mm(d, s.xn, l.gdn_qkv[static_cast<size_t>(d)], Cl,
+                       s.gdn_z, T, H, Vdl);
+                }
+                if (T == 1)
+                {
+                    if (!q8_ && dnnl_gdn_decode_mm(H))
+                    {
+                        mm(d, s.xn,
+                           l.gdn_ba[static_cast<size_t>(d)], 0,
+                           beta, T, H, nvl);
+                        mm(d, s.xn,
+                           l.gdn_ba[static_cast<size_t>(d)], nvl,
+                           alpha, T, H, nvl);
+                    }
+                    else
+                    {
+                        mm_split(
+                            d, s.xn,
+                            l.gdn_ba[static_cast<size_t>(d)],
+                            beta, nvl, alpha, nvl, Buf{}, 0,
+                            T, H);
+                    }
+                }
+                else
+                {
+                    mm(d, s.xn, l.gdn_ba[static_cast<size_t>(d)], 0,
+                       beta, T, H, nvl);
+                    mm(d, s.xn, l.gdn_ba[static_cast<size_t>(d)], nvl,
+                       alpha, T, H, nvl);
+                }
+            }
+            if (!probe().gdn_conv)
+            {
+                be_.gdn_conv_silu(
+                    d, raw_in, l.gdn_conv_w[static_cast<size_t>(d)],
+                    l.gdn_conv_state[static_cast<size_t>(d)], s.gdn_conv,
+                    T, Cl, cfg_.linear_conv_kernel_dim);
+            }
+            if (!probe().gdn_scan)
+            {
+                be_.gdn_recurrent(
+                    d, s.gdn_conv, z_in, beta, alpha,
+                    l.gdn_A_log[static_cast<size_t>(d)],
+                    l.gdn_dt_bias[static_cast<size_t>(d)],
+                    l.gdn_norm[static_cast<size_t>(d)],
+                    l.gdn_state[static_cast<size_t>(d)], s.gdn_out,
+                    T, static_cast<int>(nkl), static_cast<int>(nvl),
+                    static_cast<int>(dk), static_cast<int>(dv),
+                    static_cast<float>(cfg_.rms_norm_eps));
+            }
+            if (!probe().gdn_mm)
+            {
+                mm(d, s.gdn_out, l.gdn_out[static_cast<size_t>(d)], 0,
+                   s.red_f32, T, Vdl, H, true);
+            }
+        }
+    }
+}
+
+// A dense layer's MLP for chunk rows [r0, r0 + T) on every card, from the
+// post-attention norm's output through the down-projection's f32 partials.
+void GpuModel::mlp_rows(LayerBufs &l, int64_t r0, int64_t T)
+{
+    const int64_t H = cfg_.hidden_size;
+    const int64_t Il = cfg_.intermediate_size / g_;
+    for (int d = 0; d < g_; ++d)
+    {
+        const Scratch s = scratch_rows(d, r0);
+        Buf ff_gate = s.ff_gate;
+        Buf ff_up = s.ff_up;
+        if (T == 1)
+        {
+            if (!q8_ && dnnl_mlp_decode_mm(H))
+            {
+                mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], 0,
+                   s.ff_gate, T, H, Il);
+                mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], Il,
+                   s.ff_up, T, H, Il);
+            }
+            else if (!q8_ && contiguous_decode_mm(H))
+            {
+                mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], 0,
+                   s.ff_gate_up_decode, T, H, 2 * Il);
+                ff_gate = s.ff_gate_up_decode;
+                ff_up = view(s.ff_gate_up_decode, Il * kB16);
+            }
+            else
+            {
+                mm_split(d, s.xn, l.gate_up[static_cast<size_t>(d)],
+                         s.ff_gate, Il, s.ff_up, Il, Buf{}, 0, T, H);
+            }
+        }
+        else
+        {
+            mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], 0,
+               s.ff_gate, T, H, Il);
+            mm(d, s.xn, l.gate_up[static_cast<size_t>(d)], Il,
+               s.ff_up, T, H, Il);
+        }
+        be_.swiglu(d, ff_gate, ff_up, T * Il);
+        mm(d, ff_gate, l.down[static_cast<size_t>(d)], 0,
+           s.red_f32, T, Il, H, true);
+    }
+}
+
+// The chunk scratch of card d seen from row r0: every per-token buffer
+// offset by r0 rows. The decode-only and MoE buffers keep their base.
+GpuModel::Scratch GpuModel::scratch_rows(int d, int64_t r0) const
+{
+    Scratch s = scratch_[static_cast<size_t>(d)];
+    if (r0 == 0)
+    {
+        return s;
+    }
+    const int64_t H = cfg_.hidden_size;
+    const int64_t D = cfg_.head_dim;
+    const int64_t Nl = cfg_.num_heads / g_;
+    const int64_t Kl = cfg_.num_kv_heads / g_;
+    const int64_t NlD = Nl * D;
+    const int64_t KlD = Kl * D;
+    const int64_t nkl = cfg_.linear_num_key_heads / g_;
+    const int64_t nvl = cfg_.linear_num_value_heads / g_;
+    const int64_t dk = cfg_.linear_key_head_dim;
+    const int64_t dv = cfg_.linear_value_head_dim;
+    const int64_t Kdl = nkl * dk;
+    const int64_t Vdl = nvl * dv;
+    const int64_t Cl = 2 * Kdl + Vdl;
+    const int64_t Il = cfg_.intermediate_size / g_;
+    auto rows = [r0](Buf &b, int64_t row_bytes) {
+        if (b)
+        {
+            b = view(b, r0 * row_bytes);
+        }
+    };
+    rows(s.h, H * kB16);
+    rows(s.xn, H * kB16);
+    rows(s.tmp, H * kB16);
+    rows(s.red_f32, H * 4);
+    rows(s.q, NlD * kB16);
+    rows(s.gate, NlD * kB16);
+    rows(s.k, KlD * kB16);
+    rows(s.v, KlD * kB16);
+    rows(s.attn, NlD * kB16);
+    rows(s.gdn_raw, Cl * kB16);
+    rows(s.gdn_conv, Cl * kB16);
+    rows(s.gdn_z, Vdl * kB16);
+    rows(s.gdn_beta, nvl * kB16);
+    rows(s.gdn_a, nvl * kB16);
+    rows(s.gdn_out, Vdl * kB16);
+    rows(s.ff_gate, Il * kB16);
+    rows(s.ff_up, Il * kB16);
+    return s;
+}
+
+// Two-card prefill chunks of at least 256 rows: below that the second GEMM
+// launch per projection costs more than the overlap saves (pp256 -11% at 128,
+// pp512 +4.7% at 256; ORACLE_GPU_MICROBATCH_MIN moves it). The verify path
+// (rollback capture, decode-rows attention) stays whole, and so do the opt-in
+// scatter/bf16 exchanges, which the split full-width exchange would replace.
+bool GpuModel::microbatch(int64_t T, bool verify) const
+{
+    static const bool on = [] {
+        const char *e = std::getenv("ORACLE_GPU_MICROBATCH");
+        return !(e && e[0] == '0');
+    }();
+    return on && !microbatch_off_ && g_ == 2 && be_.allreduce_split() &&
+           !verify && !cfg_.is_moe && !probe().any &&
+           T >= microbatch_min_rows();
+}
+
+int64_t GpuModel::microbatch_min_rows()
+{
+    static const int64_t rows = [] {
+        const char *e = std::getenv("ORACLE_GPU_MICROBATCH_MIN");
+        return e ? std::max<int64_t>(2, std::atoll(e)) : int64_t{256};
+    }();
+    return rows;
+}
+
+// Cache depth from which microbatched attention layers run one attention
+// core over the whole chunk (ORACLE_GPU_MICROBATCH_ATTN_DEPTH). The 27B A/B
+// crosses over near 4K: below it the split core is ~1% faster (each half's
+// core hides the other half's exchange); over a 188K ingest the whole core is
+// 11% faster (a 512-row SDPA launch costs ~1/3 more per row).
+int64_t GpuModel::microbatch_attn_depth()
+{
+    static const int64_t depth = [] {
+        const char *e = std::getenv("ORACLE_GPU_MICROBATCH_ATTN_DEPTH");
+        return e ? std::max<int64_t>(0, std::atoll(e)) : int64_t{4096};
+    }();
+    return depth;
+}
+
+void GpuModel::reduce_begin(int slot, int64_t r0, int64_t T)
+{
+    const int64_t H = cfg_.hidden_size;
+    be_.allreduce_round_begin(slot, scratch_[0].red_f32, scratch_[1].red_f32,
+                              r0 * H, T * H);
+}
+
+void GpuModel::reduce_end(int slot, int64_t r0, int64_t T)
+{
+    const int64_t H = cfg_.hidden_size;
+    be_.allreduce_round_end(slot, scratch_[0].red_f32, scratch_[1].red_f32,
+                            scratch_[0].tmp, scratch_[1].tmp, r0 * H, T * H);
+}
+
+void GpuModel::add_residual(int64_t r0, int64_t T)
+{
+    const int64_t H = cfg_.hidden_size;
+    for (int d = 0; d < g_; ++d)
+    {
+        const Scratch s = scratch_rows(d, r0);
+        be_.add_bf16(d, s.h, s.tmp, s.h, T * H);
+    }
+}
+
+void GpuModel::post_norm_rows(LayerBufs &l, int64_t r0, int64_t T)
+{
+    const int64_t H = cfg_.hidden_size;
+    for (int d = 0; d < g_; ++d)
+    {
+        const Scratch s = scratch_rows(d, r0);
+        be_.rmsnorm(d, s.h, l.post_norm[static_cast<size_t>(d)], s.xn, T, H,
+                    static_cast<float>(cfg_.rms_norm_eps));
+    }
 }
 
 // Attention of a short query block as decode rows. Every row's key/value is
@@ -2848,12 +3063,34 @@ void GpuModel::prewarm_scratch()
     const int64_t n = std::min<int64_t>(chunk_, max_seq_);
     std::vector<int32_t> zeros(static_cast<size_t>(n), 0);
     std::vector<float> sink(static_cast<size_t>(cfg_.vocab_size));
-    cache_len_ = max_seq_ - n;
-    if (mtp_enabled_)
+    // Every lazy surface grows with the row count of a call. A chunk that
+    // prefill splits into microbatches runs split here; the chunks that run
+    // whole -- shorter than the microbatch threshold -- also get a whole pass
+    // at their tallest height when that exceeds the larger half.
+    const bool split = microbatch(n, false);
+    const int64_t whole_rows =
+        split ? std::min<int64_t>(n, microbatch_min_rows() - 1) : n;
+    auto pass = [&](int64_t rows, bool whole) {
+        microbatch_off_ = whole;
+        reset_cache();
+        cache_len_ = max_seq_ - rows;
+        if (mtp_enabled_)
+        {
+            mtp_cache_len_ = cache_len_;
+        }
+        forward_logits_f32(
+            std::vector<int32_t>(zeros.begin(), zeros.begin() + rows),
+            sink.data());
+        microbatch_off_ = false;
+    };
+    if (!split || whole_rows > n - n / 2)
     {
-        mtp_cache_len_ = cache_len_;
+        pass(whole_rows, true);
     }
-    forward_logits_f32(zeros, sink.data());
+    if (split)
+    {
+        pass(n, false);
+    }
 
     reset_cache();
     cache_len_ = max_seq_ - 1;
